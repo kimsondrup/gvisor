@@ -100,7 +100,7 @@ func (s *Sandbox) setupNetwork(conn *urpc.Client, pid int, spec *specs.Spec, con
 		if usePasst {
 			if conflictsWithPasst(conf) {
 				// Reject conflicting flags passed on start or restore in passt mode.
-				return nil, fmt.Errorf("sandbox %q uses passt networking, which cannot be combined with --netgofer, --network-proxy-path, or XDP: remove those flags", s.ID)
+				return nil, fmt.Errorf("sandbox %q uses passt networking, which cannot be combined with --netgofer, --network-proxy-path, --l3-forwarding-device, or XDP: remove those flags", s.ID)
 			}
 			return nil, s.setupPasstNetwork(conn, pid, spec, conf, disableIPv6, isRestore, udsHost, udsSandbox)
 		}
@@ -589,6 +589,12 @@ func createInterfacesAndRoutesFromNS(conn *urpc.Client, nsPath string, conf *con
 		return 0, nil, fmt.Errorf("cannot run with network enabled in root network namespace")
 	}
 
+	if conf.L3ForwardingDevice != "" {
+		if err := waitL3ForwardingDeviceReleased(conf.L3ForwardingDevice, l3ForwardingReleaseTimeout); err != nil {
+			return 0, nil, err
+		}
+	}
+
 	// Collect addresses and routes from the interfaces.
 	args, err := collectLinksAndRoutes(conf, disableIPv6, excludeRDMADevices)
 	if err != nil {
@@ -611,6 +617,14 @@ func createInterfacesAndRoutesFromNS(conn *urpc.Client, nsPath string, conf *con
 			}
 			defer udsFile.Close()
 		}
+	} else if conf.L3ForwardingDevice != "" {
+		primaryIface, err = l3ForwardingInterface(&args)
+		if err != nil {
+			return 0, nil, fmt.Errorf("finding primary interface for l3-forwarding-device: %w", err)
+		}
+		if len(args.FDBasedLinks) > 1 {
+			log.Warningf("SECURITY: --l3-forwarding-device only applies to %q. Traffic on the other %d interfaces bypasses the network namespace's netfilter rules.", primaryIface, len(args.FDBasedLinks)-1)
+		}
 	}
 
 	for i := range args.XDPLinks {
@@ -619,9 +633,9 @@ func createInterfacesAndRoutesFromNS(conn *urpc.Client, nsPath string, conf *con
 		}
 	}
 	for i := range args.FDBasedLinks {
-		// In network UDS mode the primary interface keeps its host
-		// addresses, unlike every other link.
-		if conf.UseNetworkProxy() && args.FDBasedLinks[i].Name == primaryIface {
+		// In network UDS and L3 forwarding modes the primary interface keeps
+		// its host addresses, unlike every other link.
+		if primaryIface != "" && args.FDBasedLinks[i].Name == primaryIface {
 			continue
 		}
 		if err := removeLinkAddresses(args.FDBasedLinks[i].Name, args.FDBasedLinks[i].Addresses); err != nil {
@@ -649,6 +663,12 @@ func createInterfacesAndRoutesFromNS(conn *urpc.Client, nsPath string, conf *con
 			configureProxyLink(link)
 			primaryMTU = link.MTU
 			args.FilePayload.Files = append(args.FilePayload.Files, udsFile)
+		} else if conf.L3ForwardingDevice != "" && link.Name == primaryIface {
+			files, err := setupL3Forwarding(link, conf)
+			if err != nil {
+				return 0, nil, fmt.Errorf("setting up L3 forwarding for %q: %w", link.Name, err)
+			}
+			args.FilePayload.Files = append(args.FilePayload.Files, files...)
 		} else {
 			iface, err := net.InterfaceByName(link.Name)
 			if err != nil {

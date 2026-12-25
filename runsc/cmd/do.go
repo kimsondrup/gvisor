@@ -402,6 +402,7 @@ func canFallbackToHost(conf *config.Config) bool {
 	return !conf.IsFlagExplicitlySet("network") &&
 		conf.PasstBinary == "" &&
 		!conf.UseNetworkProxy() &&
+		conf.L3ForwardingDevice == "" &&
 		conf.XDP.Mode == config.XDPModeOff &&
 		!conf.PauseExternalNetworking &&
 		conf.QDisc != config.QDiscTBF &&

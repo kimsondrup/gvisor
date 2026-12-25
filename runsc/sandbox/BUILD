@@ -10,6 +10,7 @@ go_library(
     srcs = [
         "cpulimits.go",
         "fdparking.go",
+        "l3forwarding.go",
         "network.go",
         "network_unsafe.go",
         "no_xdp.go",
@@ -74,6 +75,7 @@ go_test(
     size = "small",
     srcs = [
         "fdparking_test.go",
+        "l3forwarding_test.go",
         "metrics_test.go",
         "network_test.go",
         "passt_test.go",
@@ -82,6 +84,7 @@ go_test(
     data = ["//runsc/fdparking:fdparking_binary"],
     embed = [":sandbox"],
     deps = [
+        "//pkg/cleanup",
         "//pkg/control/server",
         "//pkg/prometheus",
         "//pkg/sentry/control/controlapi",

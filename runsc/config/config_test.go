@@ -613,6 +613,75 @@ func TestValidationFail(t *testing.T) {
 			error: "netgofer flag is incompatible with XDP",
 		},
 		{
+			name: "l3-forwarding-device+network:host",
+			flags: map[string]string{
+				"l3-forwarding-device": "mesh0",
+				"network":              "host",
+			},
+			error: "only supported with sandbox networking",
+		},
+		{
+			name: "l3-forwarding-device+rdmaproxy",
+			flags: map[string]string{
+				"l3-forwarding-device": "mesh0",
+				"rdmaproxy":            "true",
+			},
+			error: "l3-forwarding-device flag is incompatible with rdmaproxy",
+		},
+		{
+			name: "l3-forwarding-device+netgofer",
+			flags: map[string]string{
+				"l3-forwarding-device": "mesh0",
+				"netgofer":             "proxy",
+			},
+			error: "incompatible with netgofer and network-proxy-path",
+		},
+		{
+			name: "l3-forwarding-device+network-proxy-path",
+			flags: map[string]string{
+				"l3-forwarding-device": "mesh0",
+				"network-proxy-path":   "/run/netproxy.sock",
+			},
+			error: "incompatible with netgofer and network-proxy-path",
+		},
+		{
+			name: "l3-forwarding-device+xdp",
+			flags: map[string]string{
+				"l3-forwarding-device": "mesh0",
+				"EXPERIMENTAL-xdp":     "ns",
+			},
+			error: "l3-forwarding-device flag is incompatible with XDP",
+		},
+		{
+			name: "l3-forwarding-device+reproduce-nftables",
+			flags: map[string]string{
+				"l3-forwarding-device": "mesh0",
+				"reproduce-nftables":   "true",
+			},
+			error: "incompatible with reproduce-nat and reproduce-nftables",
+		},
+		{
+			name: "l3-forwarding-device:path",
+			flags: map[string]string{
+				"l3-forwarding-device": "../eth0",
+			},
+			error: "invalid character",
+		},
+		{
+			name: "l3-forwarding-device:reserved",
+			flags: map[string]string{
+				"l3-forwarding-device": "all",
+			},
+			error: "invalid interface name",
+		},
+		{
+			name: "l3-forwarding-device:long",
+			flags: map[string]string{
+				"l3-forwarding-device": "abcdefghijklmnop",
+			},
+			error: "longer than 15 bytes",
+		},
+		{
 			name: "netgofer+network-proxy-path",
 			flags: map[string]string{
 				"netgofer":           "proxy",

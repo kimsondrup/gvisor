@@ -636,6 +636,12 @@ func TestSetupRootlessNet(t *testing.T) {
 				wantErr: "cannot be combined with",
 			},
 			{
+				name:    "l3-forwarding-device",
+				conf:    &config.Config{Rootless: true, Network: config.NetworkSandbox, L3ForwardingDevice: "mesh0"},
+				resolve: sandbox.ResolvePasstBinary,
+				wantErr: "cannot be combined with",
+			},
+			{
 				name:    "xdp",
 				conf:    &config.Config{Rootless: true, Network: config.NetworkSandbox, XDP: config.XDP{Mode: config.XDPModeNS}},
 				resolve: sandbox.ResolvePasstBinary,

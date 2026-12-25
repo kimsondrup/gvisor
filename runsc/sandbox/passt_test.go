@@ -431,6 +431,7 @@ func TestResolvePasstBinary(t *testing.T) {
 		{name: "netgofer proxy", conf: config.Config{Network: config.NetworkSandbox, Rootless: true, Netgofer: config.NetgoferModeProxy}, def: existing, euid: 0, wantErr: errConflict},
 		{name: "flag with netgofer proxy", conf: config.Config{Network: config.NetworkSandbox, Rootless: true, PasstBinary: other, Netgofer: config.NetgoferModeProxy}, def: existing, euid: 0, wantErr: errConflict},
 		{name: "network-proxy-path", conf: config.Config{Network: config.NetworkSandbox, NetworkProxyPath: "/run/proxy.sock"}, def: existing, euid: 1000, wantErr: errConflict},
+		{name: "l3-forwarding-device", conf: config.Config{Network: config.NetworkSandbox, L3ForwardingDevice: "mesh0"}, def: existing, euid: 1000, wantErr: errConflict},
 		{name: "xdp", conf: config.Config{Network: config.NetworkSandbox, Rootless: true, XDP: config.XDP{Mode: config.XDPModeNS}}, def: existing, euid: 0, wantErr: errConflict},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1272,6 +1273,7 @@ func TestSetupNetworkPasst(t *testing.T) {
 		}{
 			{name: "netgofer", set: func(c *config.Config) { c.Netgofer = config.NetgoferModeProxy }},
 			{name: "network-proxy-path", set: func(c *config.Config) { c.NetworkProxyPath = "/run/proxy.sock" }},
+			{name: "l3-forwarding-device", set: func(c *config.Config) { c.L3ForwardingDevice = "mesh0" }},
 			{name: "xdp", set: func(c *config.Config) { c.XDP = config.XDP{Mode: config.XDPModeNS} }},
 		} {
 			t.Run(tc.name, func(t *testing.T) {

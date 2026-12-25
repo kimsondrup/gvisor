@@ -198,6 +198,12 @@ type Config struct {
 	// an AF_PACKET socket.
 	NetworkProxyPath string `flag:"network-proxy-path"`
 
+	// L3ForwardingDevice, if set, connects the sandbox's primary interface to
+	// the kernel routing of the container's network namespace through a veth
+	// device with this name, instead of attaching it directly to the host
+	// interface. Netfilter rules in that namespace then apply to the sandbox.
+	L3ForwardingDevice string `flag:"l3-forwarding-device"`
+
 	// PasstBinary is the absolute path of the passt binary
 	// (https://passt.top). In rootless mode with sandbox networking, runsc
 	// starts passt and netgofer (in passt mode) for outbound IPv4 access. If
@@ -562,6 +568,24 @@ type Config struct {
 	SharedRootDir string `flag:"shared-root"`
 }
 
+// validateInterfaceName checks that name is a valid name for a new network
+// interface that is also safe to use as a path component.
+func validateInterfaceName(name string) error {
+	const maxLen = 15 // IFNAMSIZ without the terminating NUL.
+	if len(name) > maxLen {
+		return fmt.Errorf("interface name %q is longer than %d bytes", name, maxLen)
+	}
+	if name == "" || name == "." || name == ".." || name == "all" || name == "default" || name == "lo" {
+		return fmt.Errorf("invalid interface name %q", name)
+	}
+	for _, r := range name {
+		if (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') && r != '_' && r != '-' && r != '.' {
+			return fmt.Errorf("invalid character %q in interface name %q", r, name)
+		}
+	}
+	return nil
+}
+
 // UseNetworkProxy reports whether --netgofer or --network-proxy-path attaches
 // the primary sandbox network interface to a Unix domain socket instead of an
 // AF_PACKET socket. It does not include rootless passt mode (see PasstBinary).
@@ -678,6 +702,27 @@ func (c *Config) Validate() error {
 		}
 		if c.XDP.Mode != XDPModeOff {
 			return fmt.Errorf("netgofer flag is incompatible with XDP")
+		}
+	}
+	if c.L3ForwardingDevice != "" {
+		if err := validateInterfaceName(c.L3ForwardingDevice); err != nil {
+			return fmt.Errorf("l3-forwarding-device: %w", err)
+		}
+		if c.Network != NetworkSandbox {
+			return fmt.Errorf("l3-forwarding-device flag is only supported with sandbox networking")
+		}
+		if c.UseNetworkProxy() {
+			return fmt.Errorf("l3-forwarding-device flag is incompatible with netgofer and network-proxy-path flags")
+		}
+		if c.XDP.Mode != XDPModeOff {
+			return fmt.Errorf("l3-forwarding-device flag is incompatible with XDP")
+		}
+		if c.RDMAProxy {
+			return fmt.Errorf("l3-forwarding-device flag is incompatible with rdmaproxy")
+		}
+		if c.ReproduceNAT || c.ReproduceNftables {
+			// The rules already apply outside of the sandbox.
+			return fmt.Errorf("l3-forwarding-device flag is incompatible with reproduce-nat and reproduce-nftables flags")
 		}
 	}
 	if c.PasstBinary != "" && !filepath.IsAbs(c.PasstBinary) {

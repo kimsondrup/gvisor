@@ -191,7 +191,7 @@ func resolvePasstBinary(conf *config.Config, euid int, hasSysAdmin func() bool, 
 		return "", nil
 	}
 	if conflictsWithPasst(conf) {
-		return "", fmt.Errorf("rootless sandbox networking requires passt (https://passt.top), which cannot be combined with --netgofer, --network-proxy-path, or XDP: remove those flags, or use --network=none or --network=host")
+		return "", fmt.Errorf("rootless sandbox networking requires passt (https://passt.top), which cannot be combined with --netgofer, --network-proxy-path, --l3-forwarding-device, or XDP: remove those flags, or use --network=none or --network=host")
 	}
 	if conf.PasstBinary != "" {
 		if !isExecutableFile(conf.PasstBinary) {
@@ -405,7 +405,7 @@ func passtCommand(ctx context.Context, passtBinary string, args ...string) *exec
 }
 
 func conflictsWithPasst(conf *config.Config) bool {
-	return conf.UseNetworkProxy() || conf.XDP.Mode != config.XDPModeOff
+	return conf.UseNetworkProxy() || conf.L3ForwardingDevice != "" || conf.XDP.Mode != config.XDPModeOff
 }
 
 // isExecutableFile reports whether path is a regular file that the caller can

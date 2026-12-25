@@ -102,6 +102,66 @@ interface (which carries the default route) is proxied and keeps its host IP
 addresses; any other non-loopback interfaces still use `AF_PACKET` sockets (with
 host addresses removed) and bypass the proxy.
 
+## Routing through the network namespace (experimental)
+
+By default, the sandbox attaches directly to the container's network interface
+and `runsc` removes the interface's IP addresses. Sandbox traffic therefore
+bypasses the kernel network stack of the container's network namespace,
+including any netfilter (iptables or nftables) rules in it. Software that relies
+on such rules, for example a service mesh that redirects a pod's traffic to a
+proxy, does not see the traffic of the sandbox.
+
+With `--l3-forwarding-device`, the interface keeps its IP addresses and `runsc`
+connects the sandbox through a veth device with the given name. The kernel then
+routes all traffic between the interface and that device:
+
+```json
+{
+    "runtimes": {
+        "runsc": {
+            "path": "/usr/local/bin/runsc",
+            "runtimeArgs": [
+                "--l3-forwarding-device=sandbox-veth"
+            ]
+       }
+    }
+}
+```
+
+Rules in the namespace can match sandbox traffic by this device name. The device
+does not exist until the sandbox starts, but rules can refer to it earlier.
+
+Consider the following before you enable this mode:
+
+*   It exposes more of the host kernel to the sandbox. The kernel's routing,
+    connection tracking and netfilter code in the container's network namespace
+    processes packets that the sandbox crafted. If a rule redirects connections
+    to a local socket, the kernel's TCP implementation does too. The sandbox
+    still cannot make additional host system calls.
+*   The sandbox can reach services that listen on all addresses (`0.0.0.0`) in
+    the container's network namespace, even without a rule. Services that listen
+    only on a loopback address are reachable only if a rule redirects traffic to
+    them.
+*   A compromised sandbox can send packets with any source address, so rules
+    that match on source addresses are not a security boundary.
+*   Only IPv4 is supported. The sandbox fails to start if the interface has an
+    IPv6 address other than a link-local one.
+*   Only the interface with the default route uses this mode. Traffic on other
+    interfaces still bypasses the namespace's netfilter rules.
+*   Broadcast and multicast traffic is not forwarded.
+*   Only one sandbox can use a network namespace at a time. For example, a second
+    container started with `docker run --network=container:...` and the same
+    runtime fails to start.
+*   The interface keeps its forwarding settings after the sandbox exits, so other
+    runtimes cannot reuse the namespace. Taking the interface down and up while
+    the sandbox runs breaks its inbound traffic.
+*   The host kernel needs `veth`, and the `clsact` qdisc with the `u32` filter,
+    which limits what the sandbox can send to the namespace.
+
+It works only with `--network=sandbox` and cannot be combined with
+`--network-proxy-path`, `--netgofer`, XDP, `--reproduce-nat` or
+`--reproduce-nftables`.
+
 ## Egress traffic shaping (TBF)
 
 gVisor can rate limit outbound sandbox traffic with a

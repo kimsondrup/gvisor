@@ -73,6 +73,10 @@ func (s *Sandbox) setupNetwork(conn *urpc.Client, pid int, spec *specs.Spec, con
 	var (
 		udsHost    *os.File
 		udsSandbox *os.File
+
+		// The sentry sends the ports that the sandbox listens on to netgofer.
+		listenersHost    *os.File
+		listenersSandbox *os.File
 	)
 	if useNetgofer {
 		fds, sockErr := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
@@ -86,6 +90,16 @@ func (s *Sandbox) setupNetwork(conn *urpc.Client, pid int, spec *specs.Spec, con
 		udsSandbox = os.NewFile(uintptr(fds[1]), "uds-sandbox")
 		defer udsHost.Close()
 		defer udsSandbox.Close()
+	}
+	if useNetgofer && !usePasst && conf.NetgoferInbound.Enabled() {
+		fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
+		if err != nil {
+			return nil, fmt.Errorf("creating listeners socket pair: %w", err)
+		}
+		listenersHost = os.NewFile(uintptr(fds[0]), "listeners-host")
+		listenersSandbox = os.NewFile(uintptr(fds[1]), "listeners-sandbox")
+		defer listenersHost.Close()
+		defer listenersSandbox.Close()
 	}
 
 	var primaryMTU int
@@ -108,7 +122,7 @@ func (s *Sandbox) setupNetwork(conn *urpc.Client, pid int, spec *specs.Spec, con
 		// This is what we will copy.
 		nsPath := filepath.Join("/proc", strconv.Itoa(pid), "ns/net")
 		var err error
-		primaryMTU, linkFiles, err = createInterfacesAndRoutesFromNS(conn, nsPath, conf, disableIPv6, specutils.RDMAEnabled(spec, conf), isRestore, udsSandbox)
+		primaryMTU, linkFiles, err = createInterfacesAndRoutesFromNS(conn, nsPath, conf, disableIPv6, specutils.RDMAEnabled(spec, conf), isRestore, udsSandbox, listenersSandbox)
 		if err != nil {
 			return nil, fmt.Errorf("creating interfaces from net namespace %q: %v", nsPath, err)
 		}
@@ -123,7 +137,7 @@ func (s *Sandbox) setupNetwork(conn *urpc.Client, pid int, spec *specs.Spec, con
 	}
 
 	if useNetgofer {
-		if err := s.startProxy(conf, spec, udsHost, pid, primaryMTU); err != nil {
+		if err := s.startProxy(conf, spec, udsHost, listenersHost, pid, primaryMTU); err != nil {
 			linkFiles.close()
 			return nil, fmt.Errorf("starting proxy: %w", err)
 		}
@@ -569,7 +583,7 @@ func collectLinksAndRoutes(conf *config.Config, disableIPv6, excludeRDMADevices 
 // them from the host.
 // Returns the MTU of the primary interface, and the link files that are slow
 // to release.
-func createInterfacesAndRoutesFromNS(conn *urpc.Client, nsPath string, conf *config.Config, disableIPv6, excludeRDMADevices, isRestore bool, udsFile *os.File) (int, parkedFDs, error) {
+func createInterfacesAndRoutesFromNS(conn *urpc.Client, nsPath string, conf *config.Config, disableIPv6, excludeRDMADevices, isRestore bool, udsFile, listenersFile *os.File) (int, parkedFDs, error) {
 	switch conf.XDP.Mode {
 	case config.XDPModeOff:
 	case config.XDPModeNS:
@@ -705,6 +719,11 @@ func createInterfacesAndRoutesFromNS(conn *urpc.Client, nsPath string, conf *con
 		return 0, nil, err
 	}
 
+	if listenersFile != nil {
+		args.SendListeners = true
+		args.FilePayload.Files = append(args.FilePayload.Files, listenersFile)
+	}
+
 	args.IsRestore = isRestore
 	log.Debugf("Setting up network, config: %+v", args)
 	if err := conn.Call(sentryapi.ContMgrSetNetworkArgs, &args, nil); err != nil {
@@ -716,8 +735,9 @@ func createInterfacesAndRoutesFromNS(conn *urpc.Client, nsPath string, conf *con
 
 // startProxy spawns the netgofer subprocess. In passt mode (s.PasstBinary is
 // non-empty), it also starts passt and runs netgofer in passt mode in the
-// current network namespace.
-func (s *Sandbox) startProxy(conf *config.Config, spec *specs.Spec, udsHost *os.File, pid int, mtu int) error {
+// current network namespace. listenersHost is nil if netgofer does not forward
+// inbound connections.
+func (s *Sandbox) startProxy(conf *config.Config, spec *specs.Spec, udsHost, listenersHost *os.File, pid int, mtu int) error {
 	passtBinary := s.PasstBinary
 	usePasst := passtBinary != ""
 	if udsHost == nil {
@@ -822,6 +842,9 @@ func (s *Sandbox) startProxy(conf *config.Config, spec *specs.Spec, udsHost *os.
 		cmd.Args = append(cmd.Args, "--empty-root")
 	}
 	donations.Donate("uds-fd", udsHost)
+	if listenersHost != nil {
+		donations.Donate("listeners-fd", listenersHost)
+	}
 	if err := profile.DonateProfileFDs(conf, &donations, true /* isGofer */, lfOpts); err != nil {
 		return fmt.Errorf("donating netgofer profile fds: %w", err)
 	}

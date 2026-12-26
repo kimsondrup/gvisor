@@ -53,6 +53,7 @@ func TestOptionsConfigKey(t *testing.T) {
 				t.Fatalf("invalid mode: %v", opt.Mode)
 			}
 		},
+		"Inbound": func(_ *testing.T, opt *Options) { opt.Inbound = !opt.Inbound },
 		"ExtraRules": func(_ *testing.T, opt *Options) {
 			if len(opt.ExtraRules) == 0 {
 				opt.ExtraRules = []seccomp.SyscallRules{
@@ -237,6 +238,33 @@ func TestRules(t *testing.T) {
 		}
 		if passtRules.Has(sys) {
 			t.Errorf("Rules(Mode: PasstMode).Has(%d) = true, want false", sys)
+		}
+	}
+}
+
+func TestRulesInbound(t *testing.T) {
+	inboundOnly := []uintptr{
+		unix.SYS_ACCEPT4,
+		unix.SYS_BIND,
+		unix.SYS_LISTEN,
+	}
+	instrumentation := goferfilter.InstrumentationFilters()
+	for _, tc := range []struct {
+		opt  Options
+		want bool
+	}{
+		{opt: Options{Mode: ProxyMode}, want: false},
+		{opt: Options{Mode: ProxyMode, Inbound: true}, want: true},
+		{opt: Options{Mode: PasstMode, Inbound: true}, want: false},
+	} {
+		rules, _ := Rules(tc.opt)
+		for _, sys := range inboundOnly {
+			if instrumentation.Has(sys) {
+				continue
+			}
+			if got := rules.Has(sys); got != tc.want {
+				t.Errorf("Rules(%s).Has(%d) = %t, want %t", tc.opt.ConfigKey(), sys, got, tc.want)
+			}
 		}
 	}
 }

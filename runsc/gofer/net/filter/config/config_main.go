@@ -196,6 +196,11 @@ func proxyModeFilters() seccomp.SyscallRules {
 				seccomp.EqualTo(unix.IPPROTO_TCP),
 				seccomp.EqualTo(unix.TCP_NODELAY),
 			},
+			seccomp.PerArg{
+				seccomp.AnyValue{}, // fd
+				seccomp.EqualTo(unix.IPPROTO_TCP),
+				seccomp.EqualTo(unix.TCP_NOTSENT_LOWAT),
+			},
 		},
 		unix.SYS_SHUTDOWN: seccomp.MatchAll{},
 		unix.SYS_SOCKET: seccomp.Or{
@@ -241,5 +246,69 @@ func proxyModeFilters() seccomp.SyscallRules {
 			},
 		},
 		unix.SYS_WRITEV: seccomp.MatchAll{},
+	})
+}
+
+// inboundFilters returns the additional syscalls for listening on host sockets
+// in proxy mode.
+func inboundFilters() seccomp.SyscallRules {
+	return seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
+		unix.SYS_ACCEPT4: seccomp.PerArg{
+			seccomp.AnyValue{},
+			seccomp.AnyValue{},
+			seccomp.AnyValue{},
+			seccomp.EqualTo(unix.SOCK_NONBLOCK | unix.SOCK_CLOEXEC),
+		},
+		// The addresses come from the sandbox. Address filtering is handled in Go.
+		unix.SYS_BIND: seccomp.Or{
+			seccomp.PerArg{
+				seccomp.AnyValue{},
+				seccomp.AnyValue{},
+				seccomp.EqualTo(unix.SizeofSockaddrInet4),
+			},
+			seccomp.PerArg{
+				seccomp.AnyValue{},
+				seccomp.AnyValue{},
+				seccomp.EqualTo(unix.SizeofSockaddrInet6),
+			},
+		},
+		// Used by net.FileConn.
+		unix.SYS_FCNTL: seccomp.PerArg{
+			seccomp.AnyValue{},
+			seccomp.EqualTo(unix.F_DUPFD_CLOEXEC),
+			seccomp.EqualTo(0),
+		},
+		unix.SYS_GETSOCKOPT: seccomp.Or{
+			// Used by unix.Accept4.
+			seccomp.PerArg{
+				seccomp.AnyValue{},
+				seccomp.EqualTo(unix.SOL_SOCKET),
+				seccomp.EqualTo(unix.SO_PROTOCOL),
+			},
+			// Used by net.FileConn.
+			seccomp.PerArg{
+				seccomp.AnyValue{},
+				seccomp.EqualTo(unix.SOL_SOCKET),
+				seccomp.EqualTo(unix.SO_TYPE),
+			},
+			seccomp.PerArg{
+				seccomp.AnyValue{},
+				seccomp.EqualTo(unix.IPPROTO_TCP),
+				seccomp.EqualTo(unix.TCP_INFO),
+			},
+		},
+		unix.SYS_LISTEN: seccomp.MatchAll{},
+		unix.SYS_SETSOCKOPT: seccomp.Or{
+			seccomp.PerArg{
+				seccomp.AnyValue{},
+				seccomp.EqualTo(unix.SOL_SOCKET),
+				seccomp.EqualTo(unix.SO_REUSEADDR),
+			},
+			seccomp.PerArg{
+				seccomp.AnyValue{},
+				seccomp.EqualTo(unix.SOL_SOCKET),
+				seccomp.EqualTo(unix.SO_LINGER),
+			},
+		},
 	})
 }

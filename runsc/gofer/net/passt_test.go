@@ -289,6 +289,7 @@ func startInProcessPasst(t *testing.T) (passtTestPeers, <-chan subcommands.ExitS
 	t.Helper()
 	udsFD, passtFD, peers := newPasstSocketPairs(t)
 	n := &Netgofer{
+		listenersFD:    -1,
 		udsFD:          udsFD,
 		passtFD:        passtFD,
 		disableSeccomp: true,
@@ -552,8 +553,9 @@ func runSeccompChild(role string) {
 	switch role {
 	case seccompChildPasstForward:
 		n := &Netgofer{
-			udsFD:   3,
-			passtFD: 4,
+			listenersFD: -1,
+			udsFD:       3,
+			passtFD:     4,
 		}
 		os.Exit(int(n.runPasstMode(&config.Config{})))
 	case seccompChildPasstSocket:
@@ -565,9 +567,10 @@ func runSeccompChild(role string) {
 		}
 		ready := make(chan struct{})
 		n := &Netgofer{
-			udsFD:   3,
-			passtFD: 4,
-			ready:   ready,
+			listenersFD: -1,
+			udsFD:       3,
+			passtFD:     4,
+			ready:       ready,
 		}
 		go func() {
 			os.Exit(int(n.runPasstMode(&config.Config{})))

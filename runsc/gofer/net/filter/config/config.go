@@ -59,7 +59,9 @@ type Options struct {
 	ProfileEnabled bool
 	CgoEnabled     bool
 	Mode           Mode
-	ExtraRules     []seccomp.SyscallRules
+	// Inbound allows netgofer to listen on host sockets in ProxyMode.
+	Inbound    bool
+	ExtraRules []seccomp.SyscallRules
 }
 
 // isInstrumentationEnabled returns whether there are any
@@ -81,6 +83,7 @@ func (opt Options) ConfigKey() string {
 	fmt.Fprintf(&sb, "Instrumentation=%t ", isInstrumentationEnabled())
 	fmt.Fprintf(&sb, "CgoEnabled=%t ", opt.CgoEnabled)
 	fmt.Fprintf(&sb, "Mode=%v ", opt.Mode)
+	fmt.Fprintf(&sb, "Inbound=%t ", opt.Inbound)
 	// Extra rules are not known at precompile time. Cannot precompile.
 	fmt.Fprintf(&sb, "ExtraRules=%t ", len(opt.ExtraRules) > 0)
 	return strings.TrimSpace(sb.String())
@@ -139,6 +142,9 @@ func rules(opt Options, vars precompiledseccomp.Values) (seccomp.SyscallRules, s
 		s.Merge(proxyModeFilters())
 		if proxyModeExtraFilters != nil {
 			s.Merge(proxyModeExtraFilters())
+		}
+		if opt.Inbound {
+			s.Merge(inboundFilters())
 		}
 	case PasstMode:
 	default:

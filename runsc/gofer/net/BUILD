@@ -8,6 +8,8 @@ package(
 go_library(
     name = "net",
     srcs = [
+        "hostsocket.go",
+        "inbound.go",
         "netgofer.go",
         "passt.go",
         "root.go",
@@ -35,6 +37,7 @@ go_library(
         "//runsc/flag",
         "//runsc/gofer/net/egressfilter",
         "//runsc/gofer/net/filter",
+        "//runsc/gofer/net/listeners",
         "//runsc/profile",
         "@com_github_google_subcommands//:go_default_library",
         "@com_github_opencontainers_runtime_spec//specs-go:go_default_library",
@@ -46,6 +49,7 @@ go_test(
     name = "netgofer_test",
     size = "small",
     srcs = [
+        "inbound_test.go",
         "netgofer_test.go",
         "passt_test.go",
     ],
@@ -58,6 +62,7 @@ go_test(
         "//pkg/tcpip/adapters/gonet",
         "//pkg/tcpip/header",
         "//pkg/tcpip/link/fdbased",
+        "//pkg/tcpip/link/loopback",
         "//pkg/tcpip/network/ipv4",
         "//pkg/tcpip/network/ipv6",
         "//pkg/tcpip/stack",
@@ -67,6 +72,7 @@ go_test(
         "//runsc/flag",
         "//runsc/gofer/net/egressfilter",
         "//runsc/gofer/net/filter",
+        "//runsc/gofer/net/listeners",
         "@com_github_google_subcommands//:go_default_library",
         "@org_golang_x_sys//unix:go_default_library",
     ],

@@ -2457,7 +2457,15 @@ func adjustSandboxOOMScoreAdj(s *sandbox.Sandbox, spec *specs.Spec, rootDir stri
 	}
 
 	// Set the lowest of all containers oom_score_adj to the sandbox.
-	return setOOMScoreAdj(s.Getpid(), lowScore)
+	if err := setOOMScoreAdj(s.Getpid(), lowScore); err != nil {
+		return err
+	}
+	// netgofer serves all containers too, and the containers and their peers can
+	// make it use much memory.
+	if pid := s.NetgoferPid.Load(); pid != 0 {
+		return setOOMScoreAdj(pid, lowScore)
+	}
+	return nil
 }
 
 // setOOMScoreAdj sets oom_score_adj to the given value for the given PID.

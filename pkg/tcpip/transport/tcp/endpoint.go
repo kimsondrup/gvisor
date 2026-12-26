@@ -440,7 +440,12 @@ type Endpoint struct {
 	// +checklocks:mu
 	isPortReserved bool
 
-	isRegistered      bool
+	isRegistered bool
+	// untrackListener removes this endpoint from the stack's listeners. It is
+	// nil if the endpoint is not one of them.
+	//
+	// +checklocks:mu
+	untrackListener   func() `state:"nosave"`
 	boundNICID        tcpip.NICID
 	route             *stack.Route `state:"nosave"`
 	ipv4TTL           uint8
@@ -815,6 +820,9 @@ func (e *Endpoint) TryLock() bool {
 // +checklocks:e.mu
 func (e *Endpoint) setEndpointState(state EndpointState) {
 	oldstate := EndpointState(e.state.Swap(uint32(state)))
+	if oldstate == StateListen && state != StateListen {
+		e.stopTrackingListener()
+	}
 	switch state {
 	case StateEstablished:
 		e.stack.Stats().TCP.CurrentEstablished.Increment()
@@ -2807,6 +2815,7 @@ func (e *Endpoint) shutdownLocked(flags tcpip.ShutdownFlags) tcpip.Error {
 		return nil
 	case e.EndpointState() == StateListen:
 		if e.shutdownFlags&tcpip.ShutdownRead != 0 {
+			e.stopTrackingListener()
 			// Reset all connections from the accept queue and keep the
 			// worker running so that it can continue handling incoming
 			// segments by replying with RST.
@@ -2868,6 +2877,7 @@ func (e *Endpoint) listen(backlog int) tcpip.Error {
 		e.rcvQueueMu.Lock()
 		e.RcvClosed = false
 		e.rcvQueueMu.Unlock()
+		e.trackListener()
 
 		return nil
 	}
@@ -2899,6 +2909,7 @@ func (e *Endpoint) listen(backlog int) tcpip.Error {
 	}
 
 	e.isRegistered = true
+	e.trackListener()
 
 	// The queue may be non-zero when we're restoring the endpoint, and it
 	// may be pre-populated with some previously accepted (but not Accepted)
@@ -2917,6 +2928,27 @@ func (e *Endpoint) listen(backlog int) tcpip.Error {
 	e.listenCtx = newListenContext(e.stack, e.protocol, rcvWnd, e.ops.GetV6Only(), e.NetProto)
 
 	return nil
+}
+
+// trackListener adds e to the stack's listeners, if it is not one of them.
+//
+// +checklocks:e.mu
+func (e *Endpoint) trackListener() {
+	if e.untrackListener != nil {
+		return
+	}
+	e.untrackListener = e.stack.TrackListener(stack.NewListener(ProtocolNumber, e.effectiveNetProtos, e.boundBindToDevice, e.TransportEndpointInfo.ID.Local))
+}
+
+// stopTrackingListener removes e from the stack's listeners, if it is one of
+// them.
+//
+// +checklocks:e.mu
+func (e *Endpoint) stopTrackingListener() {
+	if e.untrackListener != nil {
+		e.untrackListener()
+		e.untrackListener = nil
+	}
 }
 
 // Accept returns a new endpoint if a peer has established a connection

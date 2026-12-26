@@ -313,6 +313,9 @@ func (e *Endpoint) Restore(_ *stack.Stack) {
 			// All endpoints will be moved to initial state after
 			// restore. Set endpoint to its original listen state.
 			e.setEndpointState(StateListen)
+			if e.shutdownFlags&tcpip.ShutdownRead == 0 {
+				e.trackListener()
+			}
 			// Initialize the listening context.
 			rcvWnd := seqnum.Size(e.receiveBufferAvailable())
 			e.listenCtx = newListenContext(e.stack, e.protocol, rcvWnd, e.ops.GetV6Only(), e.NetProto)

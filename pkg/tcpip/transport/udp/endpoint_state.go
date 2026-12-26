@@ -49,6 +49,7 @@ func (e *endpoint) Restore(s *stack.Stack) {
 		return
 	}
 
+	e.trackListener()
 	e.thaw()
 	e.ops.InitHandler(e, e.stack, tcpip.GetStackSendBufferLimits, tcpip.GetStackReceiveBufferLimits)
 }

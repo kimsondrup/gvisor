@@ -96,6 +96,16 @@ type endpoint struct {
 	//
 	// +checklocks:mu
 	boundBindToDevice tcpip.NICID
+	// untrackListener removes this endpoint from the stack's listeners. It is
+	// nil if the endpoint is not one of them.
+	//
+	// +checklocks:mu
+	untrackListener func() `state:"nosave"`
+	// choseLocalPort is true if the application bound this endpoint to a port
+	// that it chose.
+	//
+	// +checklocks:mu
+	choseLocalPort bool
 	// +checklocks:mu
 	boundPortFlags ports.Flags
 
@@ -198,6 +208,7 @@ func (e *endpoint) Close() {
 // +checklocks:e.mu
 // +checklocksexclude:e.rcvMu
 func (e *endpoint) closeLocked() {
+	e.stopTrackingListener()
 	switch state := e.net.State(); state {
 	case transport.DatagramEndpointStateInitial:
 	case transport.DatagramEndpointStateClosed:
@@ -690,6 +701,7 @@ func (e *endpoint) Disconnect() tcpip.Error {
 	e.remotePort = id.Remote.Port()
 
 	e.net.Disconnect()
+	e.trackListener()
 
 	return nil
 }
@@ -743,6 +755,7 @@ func (e *endpoint) Connect(addr tcpip.FullAddress) tcpip.Error {
 	if err != nil {
 		return err
 	}
+	e.stopTrackingListener()
 
 	e.rcvMu.Lock()
 	e.rcvReady = true
@@ -902,12 +915,35 @@ func (e *endpoint) Bind(addr tcpip.FullAddress) tcpip.Error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	err := e.bindLocked(addr)
-	if err != nil {
+	if err := e.bindLocked(addr); err != nil {
 		return err
 	}
-
+	e.choseLocalPort = addr.Port != 0
+	e.trackListener()
 	return nil
+}
+
+// trackListener adds e to the stack's listeners, if it accepts packets from any
+// remote address on a port that the application chose.
+//
+// +checklocks:e.mu
+func (e *endpoint) trackListener() {
+	if !e.choseLocalPort || e.net.State() != transport.DatagramEndpointStateBound {
+		return
+	}
+	local := netip.AddrPortFrom(e.net.Info().ID.Local.Addr(), e.localPort)
+	e.untrackListener = e.stack.TrackListener(stack.NewListener(ProtocolNumber, e.effectiveNetProtos, e.boundBindToDevice, local))
+}
+
+// stopTrackingListener removes e from the stack's listeners, if it is one of
+// them.
+//
+// +checklocks:e.mu
+func (e *endpoint) stopTrackingListener() {
+	if e.untrackListener != nil {
+		e.untrackListener()
+		e.untrackListener = nil
+	}
 }
 
 // GetLocalAddress returns the address to which the endpoint is bound.

@@ -629,6 +629,16 @@ func (s *sender) retransmitTimerExpired() tcpip.Error {
 		return &tcpip.ErrTimeout{}
 	}
 
+	// A closed endpoint has no user that can stop waiting for the peer. Without
+	// a limit, a peer that acknowledges the probes but does not open its window
+	// keeps the endpoint and its data forever.
+	if s.ep.closed && s.zeroWindowProbing && elapsed >= s.maxRTO {
+		s.ep.stack.Stats().TCP.EstablishedTimedout.Increment()
+		// The peer still responds, so tell it that the connection is gone.
+		s.ep.sendResetLocked()
+		return &tcpip.ErrTimeout{}
+	}
+
 	// Back off the retransmission or zero-window probe timer.
 	s.RTO *= 2
 	// Cap the RTO as per RFC 1122 4.2.3.1, RFC 6298 5.5

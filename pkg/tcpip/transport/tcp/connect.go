@@ -1101,6 +1101,40 @@ func (e *Endpoint) sendData(next *segment) {
 	e.snd.sendData()
 }
 
+// sendResetLocked sends a RST to the peer.
+//
+// +checklocks:e.mu
+func (e *Endpoint) sendResetLocked() {
+	// The exact sequence number to be used for the RST is the same as the
+	// one used by Linux. We need to handle the case of window being shrunk
+	// which can cause sndNxt to be outside the acceptable window on the
+	// receiver.
+	//
+	// See: https://www.snellman.net/blog/archive/2016-02-01-tcp-rst/ for more
+	// information.
+	//
+	// e.snd and e.rcv may be nil if the endpoint is in a handshake
+	// state (e.g. SynSent) where the sender and receiver have not
+	// yet been initialized. Per Linux behavior, use a sequence
+	// number of zero when no ACK has been received (snd is nil),
+	// and a receive window of zero when rcv is nil since the
+	// connection will be immediately terminated.
+	var resetSeqNum seqnum.Value
+	var ackNum seqnum.Value
+	if e.snd != nil {
+		sndWndEnd := e.snd.SndUna.Add(e.snd.SndWnd)
+		resetSeqNum = sndWndEnd
+		if !sndWndEnd.LessThan(e.snd.SndNxt) || e.snd.SndNxt.Size(sndWndEnd) < (1<<e.snd.SndWndScale) {
+			resetSeqNum = e.snd.SndNxt
+		}
+	}
+	if e.rcv != nil {
+		ackNum = e.rcv.RcvNxt
+	}
+	const flags = header.TCPFlagAck | header.TCPFlagRst
+	e.sendEmptyRaw(flags, resetSeqNum, ackNum, 0, e.currentSACKBlocks(flags))
+}
+
 // resetConnectionLocked puts the endpoint in an error state with the given
 // error code and sends a RST if and only if the error is not ErrConnectionReset
 // indicating that the connection is being reset due to receiving a RST.
@@ -1112,34 +1146,7 @@ func (e *Endpoint) resetConnectionLocked(err tcpip.Error) {
 	switch err.(type) {
 	case *tcpip.ErrConnectionReset, *tcpip.ErrTimeout:
 	default:
-		// The exact sequence number to be used for the RST is the same as the
-		// one used by Linux. We need to handle the case of window being shrunk
-		// which can cause sndNxt to be outside the acceptable window on the
-		// receiver.
-		//
-		// See: https://www.snellman.net/blog/archive/2016-02-01-tcp-rst/ for more
-		// information.
-		//
-		// e.snd and e.rcv may be nil if the endpoint is in a handshake
-		// state (e.g. SynSent) where the sender and receiver have not
-		// yet been initialized. Per Linux behavior, use a sequence
-		// number of zero when no ACK has been received (snd is nil),
-		// and a receive window of zero when rcv is nil since the
-		// connection will be immediately terminated.
-		var resetSeqNum seqnum.Value
-		var ackNum seqnum.Value
-		if e.snd != nil {
-			sndWndEnd := e.snd.SndUna.Add(e.snd.SndWnd)
-			resetSeqNum = sndWndEnd
-			if !sndWndEnd.LessThan(e.snd.SndNxt) || e.snd.SndNxt.Size(sndWndEnd) < (1<<e.snd.SndWndScale) {
-				resetSeqNum = e.snd.SndNxt
-			}
-		}
-		if e.rcv != nil {
-			ackNum = e.rcv.RcvNxt
-		}
-		const flags = header.TCPFlagAck | header.TCPFlagRst
-		e.sendEmptyRaw(flags, resetSeqNum, ackNum, 0, e.currentSACKBlocks(flags))
+		e.sendResetLocked()
 	}
 	// Don't purge read queues here. If there's buffered data, it's still allowed
 	// to be read.

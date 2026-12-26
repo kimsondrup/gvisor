@@ -3864,6 +3864,61 @@ func TestSimpleSend(t *testing.T) {
 	})
 }
 
+// TestZeroWindowClosed checks that a closed endpoint does not wait forever for a
+// peer that acknowledges the zero window probes but never opens its window.
+func TestZeroWindowClosed(t *testing.T) {
+	for _, closed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("closed=%t", closed), func(t *testing.T) {
+			clock := faketime.NewManualClock()
+			c := context.NewWithOpts(t, context.Options{EnableV4: true, MTU: e2e.DefaultMTU, Clock: clock})
+			defer c.Cleanup()
+			c.CreateConnected(context.TestInitialSequenceNumber, 0 /* rcvWnd */, -1 /* epRcvBuf */)
+			if _, err := c.EP.Write(bytes.NewReader([]byte{1}), tcpip.WriteOptions{}); err != nil {
+				t.Fatalf("Write failed: %s", err)
+			}
+			if closed {
+				c.EP.Close()
+			}
+
+			iss := seqnum.Value(context.TestInitialSequenceNumber).Add(1)
+			var resetAt time.Duration
+			for now := time.Duration(0); now < 5*tcp.MaxRTO && resetAt == 0; now += 100 * time.Millisecond {
+				clock.Advance(100 * time.Millisecond)
+				b := c.GetPacketNonBlocking()
+				if b == nil {
+					continue
+				}
+				flags := header.TCP(header.IPv4(b.AsSlice()).Payload()).Flags()
+				b.Release()
+				if flags.Contains(header.TCPFlagRst) {
+					resetAt = now
+					break
+				}
+				c.SendPacket(nil, &context.Headers{
+					SrcPort: context.TestPort,
+					DstPort: c.Port,
+					Flags:   header.TCPFlagAck,
+					SeqNum:  iss,
+					AckNum:  c.IRS.Add(1),
+					RcvWnd:  0,
+				})
+			}
+			if !closed {
+				if resetAt != 0 {
+					t.Errorf("the open endpoint sent a reset after %s", resetAt)
+				}
+				return
+			}
+			if resetAt < tcp.MaxRTO || resetAt > 3*tcp.MaxRTO {
+				t.Errorf("reset after %s, want between %s and %s", resetAt, tcp.MaxRTO, 3*tcp.MaxRTO)
+			}
+			if got, want := tcp.EndpointState(c.EP.State()), tcp.StateError; got != want {
+				t.Errorf("got state = %s, want = %s", got, want)
+			}
+		})
+	}
+}
+
 func TestZeroWindowSend(t *testing.T) {
 	clock := faketime.NewManualClock()
 	c := context.NewWithOpts(t, context.Options{EnableV4: true, MTU: e2e.DefaultMTU, Clock: clock})

@@ -683,14 +683,74 @@ func closeWrite(c net.Conn) {
 	}
 }
 
+const (
+	smallCopyBufSize = 32 << 10
+	largeCopyBufSize = 256 << 10
+
+	// maxLargeCopyBufs limits the memory for large buffers. Peers that do not take
+	// data can keep them in use.
+	maxLargeCopyBufs = 128
+)
+
+// largeCopyBufs has an element for each large buffer in use.
+var largeCopyBufs = make(chan struct{}, maxLargeCopyBufs)
+
+var largeCopyBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, largeCopyBufSize)
+		return &buf
+	},
+}
+
+// copyStream copies from src to dst until EOF or an error. It uses a large
+// buffer only while src has a lot of data and there are not too many of them, so
+// that connections need little memory.
+func copyStream(dst io.Writer, src io.Reader) error {
+	small := make([]byte, smallCopyBufSize)
+	buf := small
+	var large *[]byte
+	release := func() {
+		if large != nil {
+			largeCopyBufPool.Put(large)
+			<-largeCopyBufs
+			large = nil
+			buf = small
+		}
+	}
+	defer release()
+	for {
+		n, err := src.Read(buf)
+		if n > 0 {
+			if _, werr := dst.Write(buf[:n]); werr != nil {
+				return werr
+			}
+		}
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if n <= len(small) && large != nil {
+			release()
+		} else if n == len(small) {
+			select {
+			case largeCopyBufs <- struct{}{}:
+				large = largeCopyBufPool.Get().(*[]byte)
+				buf = *large
+			default:
+			}
+		}
+	}
+}
+
 // splice copies data bidirectionally, propagating TCP half-close when
 // one direction reaches EOF and closing both sockets when one direction
 // terminates with an error or both complete. Each proxied connection
 // uses 2 goroutines (incoming and outgoing traffic).
 func splice(c1, c2 net.Conn) {
 	copyOneWay := func(dst, src net.Conn) {
-		_, err := io.Copy(dst, src)
-		if err != nil {
+		if err := copyStream(dst, src); err != nil {
 			_ = dst.Close()
 			_ = src.Close()
 			return

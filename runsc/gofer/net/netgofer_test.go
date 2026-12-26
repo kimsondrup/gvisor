@@ -25,6 +25,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -1211,5 +1212,42 @@ func TestNetgoferEarlyValidationClosesUDSFD(t *testing.T) {
 	if err := unix.Fstat(fds[0], &stat); err != unix.EBADF {
 		t.Errorf("Fstat on fds[0] = %v, want EBADF (fd should be closed)", err)
 		_ = unix.Close(fds[0])
+	}
+}
+
+// sizedReader returns one chunk of each of the given sizes, and records the
+// sizes of the buffers.
+type sizedReader struct {
+	chunks   []int
+	bufSizes []int
+	data     []byte
+}
+
+func (r *sizedReader) Read(b []byte) (int, error) {
+	r.bufSizes = append(r.bufSizes, len(b))
+	if len(r.chunks) == 0 {
+		return 0, io.EOF
+	}
+	n := min(r.chunks[0], len(b))
+	r.chunks = r.chunks[1:]
+	for i := range b[:n] {
+		b[i] = byte(len(r.data) + i*7)
+	}
+	r.data = append(r.data, b[:n]...)
+	return n, nil
+}
+
+func TestCopyStream(t *testing.T) {
+	const s, l = smallCopyBufSize, largeCopyBufSize
+	r := &sizedReader{chunks: []int{10, s, l, s + 1, s, 5}}
+	var got bytes.Buffer
+	if err := copyStream(&got, r); err != nil {
+		t.Fatalf("copyStream(): %v", err)
+	}
+	if !bytes.Equal(got.Bytes(), r.data) {
+		t.Errorf("copyStream() copied %d bytes that differ from the %d source bytes", got.Len(), len(r.data))
+	}
+	if want := []int{s, s, l, l, l, s, s}; !slices.Equal(r.bufSizes, want) {
+		t.Errorf("copyStream() read with buffer sizes %v, want %v", r.bufSizes, want)
 	}
 }

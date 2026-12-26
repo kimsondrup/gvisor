@@ -34,6 +34,11 @@ type processor struct {
 	// +checklocks:mu
 	pkts stack.PacketBufferList
 
+	// pktBytes is the memory size of pkts.
+	//
+	// +checklocks:mu
+	pktBytes int
+
 	// +checklocks:mu
 	queueClosed bool
 
@@ -51,6 +56,7 @@ func (p *processor) start() {
 		case w == &p.closeWaker:
 			p.mu.Lock()
 			p.pkts.Reset()
+			p.pktBytes = 0
 			p.mu.Unlock()
 			return
 		}
@@ -61,6 +67,7 @@ func (p *processor) deliverPackets() {
 	p.mu.Lock()
 	for p.pkts.Len() > 0 {
 		pkt := p.pkts.PopFront()
+		p.pktBytes -= pkt.MemSize()
 		p.mu.Unlock()
 		p.gro.Enqueue(pkt)
 		pkt.DecRef()
@@ -74,7 +81,12 @@ func (p *processor) deliverPackets() {
 type processorManager struct {
 	processors []processor
 	seed       uint32
-	ready      []bool
+
+	// maxQueueBytes is the maximum pktBytes of each processor. Zero means no
+	// maximum.
+	maxQueueBytes int
+
+	ready []bool
 }
 
 // start creates the packet queues and starts their background workers.
@@ -139,6 +151,12 @@ func (m *processorManager) queuePacket(pkt *stack.PacketBuffer, hasEthHeader boo
 	if p.queueClosed {
 		return
 	}
+	size := pkt.MemSize()
+	if m.maxQueueBytes > 0 && p.pktBytes+size > m.maxQueueBytes {
+		// Drop the packet, like a network device with a full queue.
+		return
+	}
+	p.pktBytes += size
 	p.pkts.PushBack(pkt.IncRef())
 	m.ready[pIdx] = true
 }
@@ -249,6 +267,7 @@ func (m *processorManager) detach() {
 		p.mu.Lock()
 		p.queueClosed = true
 		p.pkts.Reset()
+		p.pktBytes = 0
 		p.mu.Unlock()
 	}
 }

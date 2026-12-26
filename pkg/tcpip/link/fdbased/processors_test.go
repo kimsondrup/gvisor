@@ -288,3 +288,28 @@ func BenchmarkReceiveProcessor(b *testing.B) {
 		})
 	}
 }
+
+func TestProcessorQueueLimit(t *testing.T) {
+	const maxPackets = 3
+	newPacket := func() *stack.PacketBuffer {
+		return stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(make([]byte, 100))})
+	}
+	pkt := newPacket()
+	defer pkt.DecRef()
+
+	sink := &fakeNetworkDispatcher{}
+	defer sink.releasePackets()
+	m := processorManager{maxQueueBytes: maxPackets * pkt.MemSize()}
+	m.start(1, false, sink)
+	for round := 1; round <= 2; round++ {
+		for range maxPackets + 2 {
+			p := newPacket()
+			m.queuePacket(p, true)
+			p.DecRef()
+		}
+		m.wakeReady()
+		if got, want := len(sink.pkts), round*maxPackets; got != want {
+			t.Fatalf("round %d: delivered %d packets, want %d", round, got, want)
+		}
+	}
+}

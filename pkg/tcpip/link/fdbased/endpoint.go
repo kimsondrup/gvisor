@@ -136,8 +136,9 @@ type endpoint struct {
 	inboundDispatchers []linkDispatcher
 
 	// Each receive loop creates its own processors with these settings.
-	processorsPerChannel int
-	groEnabled           bool
+	processorsPerChannel   int
+	maxProcessorQueueBytes int
+	groEnabled             bool
 
 	mu endpointRWMutex `state:"nosave"`
 
@@ -247,6 +248,11 @@ type Options struct {
 	// count based on GOMAXPROCS and the number of FDs.
 	ProcessorsPerChannel int
 
+	// MaxProcessorQueueBytes is the maximum memory size of the packets that wait
+	// for each processor. The endpoint drops packets that arrive when the queue
+	// is full. Zero means no maximum.
+	MaxProcessorQueueBytes int
+
 	// IsPacketSocket indicates whether each FD is a packet socket.
 	// If nil, getsockname will be called.
 	IsPacketSocket []bool
@@ -298,21 +304,25 @@ func New(opts *Options) (stack.LinkEndpoint, error) {
 	if opts.ProcessorsPerChannel < 0 {
 		return nil, fmt.Errorf("opts.ProcessorsPerChannel is negative")
 	}
+	if opts.MaxProcessorQueueBytes < 0 {
+		return nil, fmt.Errorf("opts.MaxProcessorQueueBytes is negative")
+	}
 	if opts.ProcessorsPerChannel == 0 {
 		opts.ProcessorsPerChannel = max(1, gomaxprocs.Base()/len(opts.FDs))
 	}
 
 	e := &endpoint{
-		mtu:                   opts.MTU,
-		caps:                  caps,
-		closed:                opts.ClosedFunc,
-		addr:                  opts.Address,
-		hdrSize:               hdrSize,
-		packetDispatchMode:    opts.PacketDispatchMode,
-		groEnabled:            opts.GRO,
-		processorsPerChannel:  opts.ProcessorsPerChannel,
-		maxSyscallHeaderBytes: uintptr(opts.MaxSyscallHeaderBytes),
-		writevMaxIovs:         rawfile.MaxIovs,
+		mtu:                    opts.MTU,
+		caps:                   caps,
+		closed:                 opts.ClosedFunc,
+		addr:                   opts.Address,
+		hdrSize:                hdrSize,
+		packetDispatchMode:     opts.PacketDispatchMode,
+		groEnabled:             opts.GRO,
+		processorsPerChannel:   opts.ProcessorsPerChannel,
+		maxProcessorQueueBytes: opts.MaxProcessorQueueBytes,
+		maxSyscallHeaderBytes:  uintptr(opts.MaxSyscallHeaderBytes),
+		writevMaxIovs:          rawfile.MaxIovs,
 	}
 	if e.maxSyscallHeaderBytes != 0 {
 		if max := int(e.maxSyscallHeaderBytes / rawfile.SizeofIovec); max < e.writevMaxIovs {
@@ -528,6 +538,7 @@ func (e *endpoint) Attach(dispatcher stack.NetworkDispatcher) {
 		// network setup attaches replacement links and starts new readers here.
 		for i, reader := range e.inboundDispatchers {
 			m := &e.receivers[i]
+			m.maxQueueBytes = e.maxProcessorQueueBytes
 			m.start(e.processorsPerChannel, e.groEnabled, dispatcher)
 			e.wg.Go(func() { // S/R-SAFE: See above.
 				m.dispatchLoop(reader, e.closed)

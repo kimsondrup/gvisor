@@ -65,6 +65,10 @@ const (
 	defaultMaxActiveConns             = 4096
 	defaultNICID          tcpip.NICID = 1
 	maxInFlightConns                  = 10000
+
+	// maxProcessorQueueBytes limits the memory that a sandbox can use by sending
+	// packets faster than netgofer can process them.
+	maxProcessorQueueBytes = 2 << 20
 )
 
 var netgoferCaps = &specs.LinuxCapabilities{}
@@ -376,6 +380,8 @@ func (n *Netgofer) runProxyMode(conf *config.Config) subcommands.ExitStatus {
 		TXChecksumOffload:  txChecksumOffload,
 		RXChecksumOffload:  rxChecksumOffload,
 		GRO:                gvisorGRO,
+		// The sandbox can send faster than netgofer can process.
+		MaxProcessorQueueBytes: maxProcessorQueueBytes,
 		ClosedFunc: func(err tcpip.Error) {
 			closeErrMu.Lock()
 			defer closeErrMu.Unlock()

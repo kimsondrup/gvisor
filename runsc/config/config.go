@@ -2360,8 +2360,8 @@ const (
 	// NetgoferInboundOff forwards no inbound connections.
 	NetgoferInboundOff NetgoferInboundMode = iota
 
-	// NetgoferInboundListeners forwards inbound TCP connections for the ports
-	// that the sandbox listens on.
+	// NetgoferInboundListeners forwards inbound TCP connections and UDP datagrams
+	// for the ports that the sandbox listens on.
 	NetgoferInboundListeners
 )
 

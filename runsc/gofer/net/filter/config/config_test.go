@@ -247,6 +247,8 @@ func TestRulesInbound(t *testing.T) {
 		unix.SYS_ACCEPT4,
 		unix.SYS_BIND,
 		unix.SYS_LISTEN,
+		unix.SYS_RECVFROM,
+		unix.SYS_SENDTO,
 	}
 	instrumentation := goferfilter.InstrumentationFilters()
 	for _, tc := range []struct {

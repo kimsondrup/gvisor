@@ -36,6 +36,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/waiter"
+	"gvisor.dev/gvisor/runsc/gofer/net/egressfilter"
 	"gvisor.dev/gvisor/runsc/gofer/net/listeners"
 )
 
@@ -99,10 +100,14 @@ var (
 // hostAddr is the address of a host socket.
 type hostAddr struct {
 	netip.AddrPort
+	udp bool
 }
 
 // String implements fmt.Stringer.
 func (a hostAddr) String() string {
+	if a.udp {
+		return "udp " + a.AddrPort.String()
+	}
 	return "tcp " + a.AddrPort.String()
 }
 
@@ -119,6 +124,9 @@ type inboundProxy struct {
 	// link-local addresses. Host sockets only use these addresses.
 	addrs []netip.Addr
 
+	// egressFilter decides which clients the sandbox can send datagrams to.
+	egressFilter *egressfilter.Filter
+
 	// excludedPorts are ports on which netgofer never listens.
 	excludedPorts []uint16
 
@@ -127,6 +135,10 @@ type inboundProxy struct {
 
 	// largeBuffers has an element for each connection with large buffers.
 	largeBuffers chan struct{}
+
+	// udpIdleTimeout is how long the sandbox can send datagrams to a hairpin
+	// client after the last datagram.
+	udpIdleTimeout time.Duration
 
 	// keepAlive is the time between checks of the client, and between checks that
 	// the sandbox still has a connection that it closed for writing.
@@ -148,26 +160,41 @@ type inboundProxy struct {
 	// sockets are the open host sockets. Only run uses it.
 	sockets map[hostAddr]io.Closer
 
+	udpMu sync.RWMutex
+	// udpServers are the open UDP host sockets.
+	//
+	// +checklocks:udpMu
+	udpServers map[netip.AddrPort]*udpServer
+	// outboundUDP are the flows that the sandbox started from addresses without
+	// a udpServer.
+	//
+	// +checklocks:udpMu
+	outboundUDP map[netip.AddrPort]map[*gonet.UDPConn]struct{}
+
 	wg sync.WaitGroup
 }
 
 // newInboundProxy returns an inboundProxy that reads messages from fd and takes
 // ownership of it. It must be called before the seccomp filters are installed.
-func newInboundProxy(st *stack.Stack, fd int, maxConns int) (*inboundProxy, error) {
+func newInboundProxy(st *stack.Stack, fd int, egressFilter *egressfilter.Filter, maxConns int, udpIdleTimeout time.Duration) (*inboundProxy, error) {
 	if err := unix.SetNonblock(fd, true); err != nil {
 		return nil, fmt.Errorf("setting O_NONBLOCK: %w", err)
 	}
 	p := &inboundProxy{
-		st:           st,
-		file:         os.NewFile(uintptr(fd), "listeners"),
-		conns:        newConnLimiter(maxConns),
-		largeBuffers: make(chan struct{}, maxLargeBufferConns),
-		keepAlive:    keepAlivePeriod,
-		stallTimeout: inboundStallTimeout,
-		rejectLog:    log.BasicRateLimitedLogger(time.Second),
-		listenLog:    log.BasicRateLimitedLogger(time.Minute),
-		excludeLog:   log.BasicRateLimitedLogger(time.Minute),
-		sockets:      make(map[hostAddr]io.Closer),
+		st:             st,
+		file:           os.NewFile(uintptr(fd), "listeners"),
+		egressFilter:   egressFilter,
+		conns:          newConnLimiter(maxConns),
+		largeBuffers:   make(chan struct{}, maxLargeBufferConns),
+		udpIdleTimeout: udpIdleTimeout,
+		keepAlive:      keepAlivePeriod,
+		stallTimeout:   inboundStallTimeout,
+		rejectLog:      log.BasicRateLimitedLogger(time.Second),
+		listenLog:      log.BasicRateLimitedLogger(time.Minute),
+		excludeLog:     log.BasicRateLimitedLogger(time.Minute),
+		sockets:        make(map[hostAddr]io.Closer),
+		udpServers:     make(map[netip.AddrPort]*udpServer),
+		outboundUDP:    make(map[netip.AddrPort]map[*gonet.UDPConn]struct{}),
 	}
 	ifAddrs, err := net.InterfaceAddrs()
 	if err != nil {
@@ -241,9 +268,6 @@ func (p *inboundProxy) run(ctx context.Context) {
 func (p *inboundProxy) hostAddrs(ls []listeners.Listener) map[hostAddr]struct{} {
 	addrs := make(map[hostAddr]struct{})
 	for _, l := range ls {
-		if l.UDP {
-			continue
-		}
 		if slices.Contains(p.excludedPorts, l.Port) {
 			p.excludeLog.Warningf("The sandbox listens on port %d, but netgofer does not forward it because of --netgofer-inbound-exclude-ports", l.Port)
 			continue
@@ -263,7 +287,7 @@ func (p *inboundProxy) hostAddrs(ls []listeners.Listener) map[hostAddr]struct{} 
 				p.rejectLog.Warningf("Too many listeners, ignoring port %d and later ones", l.Port)
 				return addrs
 			}
-			addrs[hostAddr{AddrPort: netip.AddrPortFrom(a, l.Port)}] = struct{}{}
+			addrs[hostAddr{AddrPort: netip.AddrPortFrom(a, l.Port), udp: l.UDP}] = struct{}{}
 		}
 	}
 	return addrs
@@ -298,6 +322,16 @@ func (p *inboundProxy) update(ctx context.Context, want map[hostAddr]struct{}) b
 
 // listen opens a host socket and starts to forward its traffic.
 func (p *inboundProxy) listen(ctx context.Context, a hostAddr) (io.Closer, error) {
+	if a.udp {
+		sock, err := listenUDP(a.AddrPort)
+		if err != nil {
+			return nil, err
+		}
+		s := newUDPServer(p, sock, a.AddrPort)
+		p.addUDPServer(s)
+		p.wg.Go(s.serve)
+		return s, nil
+	}
 	l, err := listenTCP(a.AddrPort)
 	if err != nil {
 		return nil, err

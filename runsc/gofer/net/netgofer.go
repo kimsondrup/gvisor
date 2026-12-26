@@ -101,7 +101,7 @@ var inboundCaps = &specs.LinuxCapabilities{
 //
 // Limitations:
 //   - Only TCP and UDP traffic is supported. Inbound traffic is only supported
-//     for TCP, and if --listeners-fd is set. See inbound.go.
+//     if --listeners-fd is set. See inbound.go.
 //   - Link-local destinations (169.254.0.0/16 and fe80::/10, including GCE
 //     metadata DNS 169.254.169.254 and NodeLocal DNSCache 169.254.20.10) are
 //     blocked by the egress filter.
@@ -377,8 +377,12 @@ func (n *Netgofer) runProxyMode(conf *config.Config) subcommands.ExitStatus {
 	n.activeConns = make(chan struct{}, maxActive)
 
 	if n.listenersFD >= 0 {
+		udpIdleTimeout := n.udpIdleTimeout
+		if udpIdleTimeout <= 0 {
+			udpIdleTimeout = defaultUDPIdleTimeout
+		}
 		var err error
-		if n.inbound, err = newInboundProxy(st, n.listenersFD, maxActive); err != nil {
+		if n.inbound, err = newInboundProxy(st, n.listenersFD, n.egressFilter, maxActive, udpIdleTimeout); err != nil {
 			log.Warningf("Failed to initialize inbound proxy: %v", err)
 			return subcommands.ExitFailure
 		}
@@ -413,7 +417,14 @@ func (n *Netgofer) runProxyMode(conf *config.Config) subcommands.ExitStatus {
 	udpForwarder := udp.NewForwarder(st, func(r *udp.ForwarderRequest) bool {
 		return n.handleOutboundUDPRequest(ctx, &wg, &wgMu, &stopping, udpRejectLog, r)
 	})
-	st.SetTransportProtocolHandler(udp.ProtocolNumber, udpForwarder.HandlePacket)
+	st.SetTransportProtocolHandler(udp.ProtocolNumber, func(id stack.TransportEndpointID, pkt *stack.PacketBuffer) bool {
+		if n.inbound != nil {
+			if s := n.inbound.udpServer(id.Remote); s != nil {
+				return s.handleFromSandbox(id, pkt)
+			}
+		}
+		return udpForwarder.HandlePacket(id, pkt)
+	})
 
 	var (
 		closeErrMu sync.Mutex
@@ -621,10 +632,17 @@ func (n *Netgofer) handleOutboundUDPRequest(ctx context.Context, wg *sync.WaitGr
 	wgMu.Unlock()
 
 	c := gonet.NewUDPConn(&wq, ep)
+	sandboxAddr := r.ID().Remote
 	go func() {
 		defer wg.Done()
 		defer func() { <-n.activeConns }()
 		defer c.Close()
+		if n.inbound != nil {
+			if !n.inbound.trackOutboundUDP(sandboxAddr, c) {
+				return
+			}
+			defer n.inbound.untrackOutboundUDP(sandboxAddr, c)
+		}
 		n.proxyOutboundUDP(ctx, c, originalDst)
 	}()
 	return true

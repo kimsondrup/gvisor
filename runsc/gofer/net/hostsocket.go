@@ -153,6 +153,51 @@ func (*hostSocket) retry(wait func(func(uintptr) bool) error, f func(fd int) err
 	return err
 }
 
+// udpHostSocket is a UDP hostSocket.
+type udpHostSocket struct {
+	*hostSocket
+}
+
+func listenUDP(a netip.AddrPort) (*udpHostSocket, error) {
+	s, err := newHostSocket(unix.SOCK_DGRAM, a)
+	if err != nil {
+		return nil, err
+	}
+	return &udpHostSocket{s}, nil
+}
+
+func (s *udpHostSocket) readFrom(b []byte) (int, netip.AddrPort, error) {
+	var (
+		n    int
+		from unix.Sockaddr
+	)
+	err := s.retry(s.rc.Read, func(fd int) error {
+		var err error
+		n, from, err = unix.Recvfrom(fd, b, 0)
+		return err
+	})
+	if err != nil {
+		return 0, netip.AddrPort{}, err
+	}
+	return n, fromSockaddr(from), nil
+}
+
+// trySendTo sends a datagram. It returns EAGAIN if the socket is full.
+func (s *udpHostSocket) trySendTo(b []byte, to netip.AddrPort) error {
+	sa := toSockaddr(to)
+	var err error
+	if closedErr := s.rc.Control(func(fd uintptr) {
+		for {
+			if err = unix.Sendto(int(fd), b, 0, sa); err != unix.EINTR {
+				return
+			}
+		}
+	}); closedErr != nil {
+		return net.ErrClosed
+	}
+	return err
+}
+
 // tcpHostListener is a listening TCP hostSocket.
 type tcpHostListener struct {
 	*hostSocket

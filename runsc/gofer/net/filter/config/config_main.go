@@ -279,7 +279,7 @@ func inboundFilters() seccomp.SyscallRules {
 			seccomp.EqualTo(0),
 		},
 		unix.SYS_GETSOCKOPT: seccomp.Or{
-			// Used by unix.Accept4.
+			// Used by unix.Accept4 and unix.Recvfrom.
 			seccomp.PerArg{
 				seccomp.AnyValue{},
 				seccomp.EqualTo(unix.SOL_SOCKET),
@@ -298,6 +298,18 @@ func inboundFilters() seccomp.SyscallRules {
 			},
 		},
 		unix.SYS_LISTEN: seccomp.MatchAll{},
+		unix.SYS_RECVFROM: seccomp.PerArg{
+			seccomp.AnyValue{},
+			seccomp.AnyValue{},
+			seccomp.AnyValue{},
+			seccomp.EqualTo(0),
+		},
+		unix.SYS_SENDTO: seccomp.PerArg{
+			seccomp.AnyValue{},
+			seccomp.AnyValue{},
+			seccomp.AnyValue{},
+			seccomp.EqualTo(0),
+		},
 		unix.SYS_SETSOCKOPT: seccomp.Or{
 			seccomp.PerArg{
 				seccomp.AnyValue{},

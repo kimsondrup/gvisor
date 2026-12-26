@@ -10,6 +10,7 @@ go_library(
     srcs = [
         "hostsocket.go",
         "inbound.go",
+        "inbound_udp.go",
         "netgofer.go",
         "passt.go",
         "root.go",
@@ -19,9 +20,11 @@ go_library(
         "//runsc:__subpackages__",
     ],
     deps = [
+        "//pkg/buffer",
         "//pkg/log",
         "//pkg/tcpip",
         "//pkg/tcpip/adapters/gonet",
+        "//pkg/tcpip/checksum",
         "//pkg/tcpip/header",
         "//pkg/tcpip/link/fdbased",
         "//pkg/tcpip/network/ipv4",

@@ -96,6 +96,7 @@ type Netgofer struct {
 
 	udsFD          int
 	passtFD        int
+	emptyRoot      bool
 	mtu            int
 	applyCaps      bool
 	allowLoopback  bool
@@ -129,6 +130,7 @@ func (*Netgofer) Usage() string {
 func (n *Netgofer) SetFlags(f *flag.FlagSet) {
 	f.IntVar(&n.udsFD, "uds-fd", -1, "FD of the host side UDS")
 	f.IntVar(&n.passtFD, "passt-fd", -1, "FD of a connected SOCK_STREAM socket to passt. If set, netgofer runs in passt mode")
+	f.BoolVar(&n.emptyRoot, "empty-root", false, "if true, replace the root filesystem with an empty one. Requires a new mount namespace")
 	f.IntVar(&n.mtu, "mtu", DefaultMTU, "MTU for the network interface")
 	f.BoolVar(&n.applyCaps, "apply-caps", true, "if true, apply capabilities to restrict what the netgofer process can do")
 	f.IntVar(&n.maxActiveConns, "max-active-conns", defaultMaxActiveConns, "maximum number of concurrent active connections")
@@ -169,25 +171,46 @@ func (n *Netgofer) Execute(_ context.Context, f *flag.FlagSet, args ...any) subc
 
 	log.Infof("Starting netgofer for sandbox %q", sandboxID)
 
+	if n.emptyRoot && !n.applyCaps {
+		n.closeFDs()
+		return util.Errorf("--empty-root requires --apply-caps")
+	}
 	if n.applyCaps {
 		if config.CgoEnabled {
-			log.Warningf("PERF: Need to re-exec in order to drop capabilities, due to cgo build. This slows down gVisor startup. Use a pure-Go gVisor build for faster startup.")
-			// Clear FD_CLOEXEC so udsFD and passtFD survive re-exec.
-			if _, _, errno := unix.RawSyscall(unix.SYS_FCNTL, uintptr(n.udsFD), unix.F_SETFD, 0); errno != 0 {
+			if n.emptyRoot {
+				// The re-exec needs the files of the root filesystem.
 				n.closeFDs()
-				return util.Errorf("error clearing CLOEXEC on udsFD: %v", errno)
+				return util.Errorf("cannot hide the host filesystem from netgofer in a cgo build. Use a pure-Go gVisor build")
 			}
-			if n.passtFD >= 0 {
-				if _, _, errno := unix.RawSyscall(unix.SYS_FCNTL, uintptr(n.passtFD), unix.F_SETFD, 0); errno != 0 {
+			log.Warningf("PERF: Need to re-exec in order to drop capabilities, due to cgo build. This slows down gVisor startup. Use a pure-Go gVisor build for faster startup.")
+			// Clear FD_CLOEXEC so that the FDs survive re-exec.
+			for _, fd := range []int{n.udsFD, n.passtFD} {
+				if fd < 0 {
+					continue
+				}
+				if _, _, errno := unix.RawSyscall(unix.SYS_FCNTL, uintptr(fd), unix.F_SETFD, 0); errno != 0 {
 					n.closeFDs()
-					return util.Errorf("error clearing CLOEXEC on passtFD: %v", errno)
+					return util.Errorf("error clearing CLOEXEC on FD %d: %v", fd, errno)
 				}
 			}
-			reexecArgs := sandboxsetup.PrepareArgs(n.Name(), f, map[string]string{"apply-caps": "false"})
+			reexecArgs := sandboxsetup.PrepareArgs(n.Name(), f, map[string]string{"apply-caps": "false", "empty-root": "false"})
 			util.Fatalf("setCapsAndCallSelf(%v, %v): %v", reexecArgs, netgoferCaps, sandboxsetup.SetCapsAndCallSelf(reexecArgs, netgoferCaps))
 			panic("unreachable")
 		}
-		if err := sandboxsetup.ApplyCapsAllThreads(netgoferCaps, nil); err != nil {
+		// Resolving capabilities needs procfs, and changing the root needs
+		// capabilities.
+		caps, err := sandboxsetup.ResolveThreadCaps(netgoferCaps, nil)
+		if err != nil {
+			n.closeFDs()
+			return util.Errorf("resolving capabilities: %v", err)
+		}
+		if n.emptyRoot {
+			if err := enterEmptyRoot(); err != nil {
+				n.closeFDs()
+				return util.Errorf("entering empty root: %v", err)
+			}
+		}
+		if err := caps.Apply(nil); err != nil {
 			n.closeFDs()
 			return util.Errorf("dropping capabilities: %v", err)
 		}

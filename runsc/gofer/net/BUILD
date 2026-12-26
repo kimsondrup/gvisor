@@ -10,6 +10,7 @@ go_library(
     srcs = [
         "netgofer.go",
         "passt.go",
+        "root.go",
     ],
     visibility = [
         "//:__pkg__",

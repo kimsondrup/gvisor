@@ -731,6 +731,7 @@ func (s *Sandbox) startProxy(conf *config.Config, spec *specs.Spec, udsHost *os.
 	// opens the host sockets, and a rootless runsc cannot join the sandbox
 	// network namespace.
 	var nss []specs.LinuxNamespace
+	isolate := !usePasst && !conf.TestOnlyAllowRunAsCurrentUserWithoutChroot
 	if !usePasst {
 		netNS := fmt.Sprintf("/proc/%d/ns/net", pid)
 		if _, err := os.Stat(netNS); err != nil {
@@ -740,6 +741,14 @@ func (s *Sandbox) startProxy(conf *config.Config, spec *specs.Spec, udsHost *os.
 			Type: specs.NetworkNamespace,
 			Path: netNS,
 		}}
+		if isolate {
+			nss = append(nss,
+				specs.LinuxNamespace{Type: specs.MountNamespace},
+				specs.LinuxNamespace{Type: specs.PIDNamespace},
+				specs.LinuxNamespace{Type: specs.IPCNamespace},
+				specs.LinuxNamespace{Type: specs.UTSNamespace},
+			)
+		}
 	}
 
 	// Ensure we don't leak FDs to the netgofer and passt processes.
@@ -789,6 +798,9 @@ func (s *Sandbox) startProxy(conf *config.Config, spec *specs.Spec, udsHost *os.
 	cmd.Args = append(cmd.Args, "netgofer", fmt.Sprintf("--mtu=%d", mtu))
 	if conf.Netgofer.AllowLoopback() {
 		cmd.Args = append(cmd.Args, "--allow-loopback")
+	}
+	if isolate {
+		cmd.Args = append(cmd.Args, "--empty-root")
 	}
 	donations.Donate("uds-fd", udsHost)
 	if err := profile.DonateProfileFDs(conf, &donations, true /* isGofer */, lfOpts); err != nil {

@@ -266,6 +266,19 @@ func configureProxyLink(link *sentryapi.FDBasedLink) {
 	}
 }
 
+// setProxyLinkMTU sets the MTU of link and of all routes that use it.
+func setProxyLinkMTU(args *sentryapi.CreateLinksAndRoutesArgs, link *sentryapi.FDBasedLink, mtu int) {
+	link.MTU = mtu
+	for i := range link.Routes {
+		link.Routes[i].MTU = 0
+	}
+	for _, gw := range []*sentryapi.DefaultRoute{&args.Defaultv4Gateway, &args.Defaultv6Gateway} {
+		if gw.Name == link.Name {
+			gw.Route.MTU = 0
+		}
+	}
+}
+
 func createDefaultLoopbackInterface(conf *config.Config, conn *urpc.Client, isRestore bool) error {
 	link := sentryapi.DefaultLoopbackLink
 	link.GVisorGRO = conf.GVisorGRO
@@ -647,6 +660,9 @@ func createInterfacesAndRoutesFromNS(conn *urpc.Client, nsPath string, conf *con
 		link := &args.FDBasedLinks[i]
 		if conf.UseNetworkProxy() && link.Name == primaryIface {
 			configureProxyLink(link)
+			if conf.NetgoferMTU != 0 {
+				setProxyLinkMTU(&args, link, conf.NetgoferMTU)
+			}
 			primaryMTU = link.MTU
 			args.FilePayload.Files = append(args.FilePayload.Files, udsFile)
 		} else {
@@ -798,6 +814,9 @@ func (s *Sandbox) startProxy(conf *config.Config, spec *specs.Spec, udsHost *os.
 	cmd.Args = append(cmd.Args, "netgofer", fmt.Sprintf("--mtu=%d", mtu))
 	if conf.Netgofer.AllowLoopback() {
 		cmd.Args = append(cmd.Args, "--allow-loopback")
+	}
+	if conf.NetgoferMaxConns > 0 {
+		cmd.Args = append(cmd.Args, fmt.Sprintf("--max-active-conns=%d", conf.NetgoferMaxConns))
 	}
 	if isolate {
 		cmd.Args = append(cmd.Args, "--empty-root")

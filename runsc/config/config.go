@@ -198,6 +198,15 @@ type Config struct {
 	// an AF_PACKET socket.
 	NetworkProxyPath string `flag:"network-proxy-path"`
 
+	// NetgoferMaxConns is the maximum number of concurrent outbound connections
+	// and UDP flows that netgofer forwards. Zero means the netgofer default.
+	NetgoferMaxConns int `flag:"netgofer-max-conns"`
+
+	// NetgoferMTU is the MTU of the link between the sandbox and netgofer. Zero
+	// means the MTU of the host interface. The link ends at netgofer, so its MTU
+	// does not depend on the host network.
+	NetgoferMTU int `flag:"netgofer-mtu"`
+
 	// PasstBinary is the absolute path of the passt binary
 	// (https://passt.top). In rootless mode with sandbox networking, runsc
 	// starts passt and netgofer (in passt mode) for outbound IPv4 access. If
@@ -562,6 +571,14 @@ type Config struct {
 	SharedRootDir string `flag:"shared-root"`
 }
 
+const (
+	// minNetgoferMTU is the smallest MTU that IPv6 allows.
+	minNetgoferMTU = 1280
+
+	// maxNetgoferMTU is the largest size of an IPv4 packet.
+	maxNetgoferMTU = 65535
+)
+
 // UseNetworkProxy reports whether --netgofer or --network-proxy-path attaches
 // the primary sandbox network interface to a Unix domain socket instead of an
 // AF_PACKET socket. It does not include rootless passt mode (see PasstBinary).
@@ -679,6 +696,15 @@ func (c *Config) Validate() error {
 		if c.XDP.Mode != XDPModeOff {
 			return fmt.Errorf("netgofer flag is incompatible with XDP")
 		}
+	}
+	if !c.Netgofer.Enabled() && (c.NetgoferMaxConns != 0 || c.NetgoferMTU != 0) {
+		return fmt.Errorf("netgofer-max-conns and netgofer-mtu flags require the netgofer flag")
+	}
+	if c.NetgoferMaxConns < 0 {
+		return fmt.Errorf("netgofer-max-conns must be >= 0, got: %d", c.NetgoferMaxConns)
+	}
+	if c.NetgoferMTU != 0 && (c.NetgoferMTU < minNetgoferMTU || c.NetgoferMTU > maxNetgoferMTU) {
+		return fmt.Errorf("netgofer-mtu must be 0 or from %d to %d, got: %d", minNetgoferMTU, maxNetgoferMTU, c.NetgoferMTU)
 	}
 	if c.PasstBinary != "" && !filepath.IsAbs(c.PasstBinary) {
 		return fmt.Errorf("passt-binary must be an absolute path, got %q", c.PasstBinary)

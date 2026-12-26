@@ -589,6 +589,26 @@ func TestValidationFail(t *testing.T) {
 			error: "--platform=auto accepts only --platform_device_path={platform}={path}",
 		},
 		{
+			name:  "netgofer-max-conns without netgofer",
+			flags: map[string]string{"netgofer-max-conns": "1"},
+			error: "flags require the netgofer flag",
+		},
+		{
+			name:  "negative netgofer-max-conns",
+			flags: map[string]string{"netgofer": "proxy", "netgofer-max-conns": "-1"},
+			error: "netgofer-max-conns must be >= 0",
+		},
+		{
+			name:  "netgofer-mtu too small",
+			flags: map[string]string{"netgofer": "proxy", "netgofer-mtu": "1279"},
+			error: "netgofer-mtu must be 0 or from 1280 to 65535",
+		},
+		{
+			name:  "netgofer-mtu too large",
+			flags: map[string]string{"netgofer": "proxy", "netgofer-mtu": "65536"},
+			error: "netgofer-mtu must be 0 or from 1280 to 65535",
+		},
+		{
 			name: "netgofer+network:none",
 			flags: map[string]string{
 				"netgofer": "proxy",

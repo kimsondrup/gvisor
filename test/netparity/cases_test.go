@@ -700,6 +700,41 @@ var testCases = []testCase{
 		onlyServer: true,
 	},
 	{
+		// A firewall rule next to the server drops the packets of the client.
+		name:       "tcp/server drops connections",
+		onlyServer: true,
+		server: func(s side) (string, error) {
+			// Without its listener, the server refuses the client when the rule is gone.
+			if err := dropRule("-I", s.addr); err != nil {
+				return "", err
+			}
+			defer dropRule("-D", s.addr)
+			l, err := listenTCP(s.addr)
+			if err != nil {
+				return "", err
+			}
+			defer l.Close()
+			s.ready()
+			l.SetDeadline(time.Now().Add(3 * time.Second))
+			if c, err := l.AcceptTCP(); err == nil {
+				return "connection", c.Close()
+			}
+			return "no connection", nil
+		},
+		client: func(s side) (string, error) {
+			c, err := net.DialTimeout("tcp", s.addr.String(), 2*time.Second)
+			if err != nil {
+				return errString(err), nil
+			}
+			defer c.Close()
+			c.SetDeadline(time.Now().Add(caseTimeout))
+			_, err = c.Read(make([]byte, 1))
+			return "connected, then " + errString(err), nil
+		},
+		wantServer: "no connection",
+		wantClient: "timeout",
+	},
+	{
 		name:        "tcp/no listener",
 		serverSends: packets{Resets: true},
 		client: func(s side) (string, error) {
@@ -1235,6 +1270,28 @@ func tcpClient(f func(side, *net.TCPConn) string) func(side) (string, error) {
 		defer c.Close()
 		return f(s, c), nil
 	}
+}
+
+// dropRule adds a firewall rule that drops TCP packets to addr if op is "-I", and
+// deletes it if op is "-D".
+func dropRule(op string, addr netip.AddrPort) error {
+	name := "iptables"
+	if addr.Addr().Is6() {
+		name = "ip6tables"
+	}
+	var errs []error
+	// The default can be the version for nftables, which does not work in gVisor.
+	for _, name := range []string{name, name + "-legacy"} {
+		cmd := exec.Command(name, op, "INPUT", "-p", "tcp", "-d", addr.Addr().String(), "--dport", fmt.Sprint(addr.Port()), "-j", "DROP")
+		// The sandbox cannot write to the default lock file.
+		cmd.Env = append(os.Environ(), "XTABLES_LOCKFILE=/dev/null")
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			return nil
+		}
+		errs = append(errs, fmt.Errorf("%s: %v: %s", name, err, out))
+	}
+	return errors.Join(errs...)
 }
 
 func listenTCP(addr netip.AddrPort) (*net.TCPListener, error) {

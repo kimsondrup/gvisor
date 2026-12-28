@@ -69,11 +69,12 @@ type environment struct {
 	slowListen bool
 }
 
+// The command iptables needs --net-raw.
 var environments = []environment{
 	{name: "host"},
 	{name: "netns", netns: true},
-	{name: "netstack", netns: true, runscFlags: []string{"--network=sandbox"}},
-	{name: "netgofer", netns: true, runscFlags: []string{"--network=sandbox", "--netgofer=proxy", "--netgofer-inbound=listeners"}, slowListen: true},
+	{name: "netstack", netns: true, runscFlags: []string{"--network=sandbox", "--net-raw"}},
+	{name: "netgofer", netns: true, runscFlags: []string{"--network=sandbox", "--net-raw", "--netgofer=proxy", "--netgofer-inbound=listeners"}, slowListen: true},
 }
 
 // knownFailure is a case that is allowed to fail until gVisor behaves like Linux.
@@ -105,6 +106,7 @@ const (
 	onlyPeer    = "netgofer only forwards datagrams of the address to which the application sent one"
 	usedUp      = "netgofer keeps closed UDP sockets for 30 seconds, and refuses everything when it has 4096 connections"
 	otherError  = "netgofer refuses a connection if its own connection fails for any reason"
+	hostAccepts = "by design: netgofer accepts a connection before a firewall rule in the sandbox can drop it"
 	lateReset   = "netgofer sees a reset only after a while if the application and the client send nothing"
 	noTimeout   = "TCP_USER_TIMEOUT only has an effect on the connection to netgofer"
 	noICMPv6    = "netstack ignores the ICMPv6 error for an unreachable address"
@@ -131,6 +133,7 @@ var knownFailures = []knownFailure{
 	{env: "netstack", role: "client", name: "tcp/client exits after sending", server: "data is missing", random: true, reason: lostAtExit},
 	{env: "netstack", role: "server", name: "tcp/server exits after sending", client: "data is missing", random: true, reason: lostAtExit},
 	{env: "netgofer", role: "server", name: "tcp/server exits after sending", client: "data is missing", random: true, reason: lostAtExit},
+	{env: "netgofer", role: "server", name: "tcp/server drops connections", client: "connected, then connection reset by peer", reason: hostAccepts},
 	{env: "netgofer", role: "server", name: "tcp/client resets after half close", server: "all 0 bytes, then EOF, then poll did not return, now it has IN OUT RDHUP", reason: lateReset},
 	{env: "netgofer", role: "client", name: "tcp/client exits after sending", server: "data is missing", random: true, reason: lostAtExit},
 	{env: "netgofer", role: "client", name: "tcp/server resets right after accept", client: "connect: connection refused", random: true, reason: refused},

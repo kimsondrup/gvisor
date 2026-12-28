@@ -75,6 +75,8 @@ type testCase struct {
 	onlyClient bool
 	// onlyServer is true if the client must be on Linux.
 	onlyServer bool
+	// twoServers is true if there is also a server on secondAddr.
+	twoServers bool
 	// exits is true if the application exits after the case, so that its sandbox ends.
 	exits bool
 	// serverSends and clientSends are what the network stack of that side must send.
@@ -654,6 +656,9 @@ var testCases = []testCase{
 				}
 				if err != nil {
 					result = "UDP: " + errString(err)
+					if errors.Is(err, os.ErrDeadlineExceeded) {
+						result += fmt.Sprintf(" after %d answers", i)
+					}
 					break
 				}
 			}
@@ -920,7 +925,8 @@ var testCases = []testCase{
 	{
 		// The client talks to two servers with one socket.
 		// Inspired by the syscall test SendToAddressOtherThanConnected.
-		name: "udp/two servers",
+		name:       "udp/two servers",
+		twoServers: true,
 		server: func(s side) (string, error) {
 			var conns [2]*net.UDPConn
 			for i := range conns {

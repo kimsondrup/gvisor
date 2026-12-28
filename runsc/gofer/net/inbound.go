@@ -37,6 +37,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/waiter"
 	"gvisor.dev/gvisor/runsc/boot/listeners"
+	"gvisor.dev/gvisor/runsc/gofer/net/egressfilter"
 )
 
 const (
@@ -107,11 +108,23 @@ var (
 // hostAddr is the address of a host socket.
 type hostAddr struct {
 	netip.AddrPort
+	udp bool
 }
 
 // String implements fmt.Stringer.
 func (a hostAddr) String() string {
+	if a.udp {
+		return "udp " + a.AddrPort.String()
+	}
 	return "tcp " + a.AddrPort.String()
+}
+
+// inboundSocket is an open host socket and the server that uses it.
+type inboundSocket interface {
+	io.Closer
+
+	// isClosed returns true if Close was called.
+	isClosed() bool
 }
 
 // inboundProxy forwards connections from the host network to the sandbox. It
@@ -128,9 +141,12 @@ type inboundProxy struct {
 	// namespace can have others that the sandbox does not have.
 	addrs []netip.Addr
 
-	// hairpins has the address that replaces each address of the sandbox if a
+	// hairpins has the address that replaces each address of the sandbox if a TCP
 	// client uses it.
 	hairpins map[netip.Addr]netip.Addr
+
+	// egressFilter decides which clients the sandbox can send datagrams to.
+	egressFilter *egressfilter.Filter
 
 	// excludedPorts are ports on which netgofer never listens.
 	excludedPorts []uint16
@@ -162,8 +178,10 @@ type inboundProxy struct {
 	// active has an *activeConn for the connTuple of each connection.
 	active sync.Map
 
-	// sockets are the open host sockets. Only run uses it.
-	sockets map[hostAddr]*hostSocket
+	// sockets are the open host sockets. Only run changes it, and holds socketsMu
+	// while it does. All others need socketsMu to read it.
+	sockets   map[hostAddr]inboundSocket
+	socketsMu sync.RWMutex
 
 	wg sync.WaitGroup
 }
@@ -171,7 +189,7 @@ type inboundProxy struct {
 // newInboundProxy returns an inboundProxy that reads messages from fd and takes
 // ownership of it. addrs are the addresses of the sandbox. It must be called
 // before the seccomp filters are installed.
-func newInboundProxy(st *stack.Stack, fd int, addrs []netip.Addr, maxConns int) (*inboundProxy, error) {
+func newInboundProxy(st *stack.Stack, fd int, addrs []netip.Addr, egressFilter *egressfilter.Filter, maxConns int) (*inboundProxy, error) {
 	if err := unix.SetNonblock(fd, true); err != nil {
 		return nil, fmt.Errorf("setting O_NONBLOCK: %w", err)
 	}
@@ -183,6 +201,7 @@ func newInboundProxy(st *stack.Stack, fd int, addrs []netip.Addr, maxConns int) 
 		st:           st,
 		file:         file,
 		hairpins:     hairpinAddrs(addrs),
+		egressFilter: egressFilter,
 		conns:        newConnLimiter(maxConns),
 		largeBuffers: make(chan struct{}, maxLargeBufferConns),
 		keepAlive:    keepAlivePeriod,
@@ -190,7 +209,7 @@ func newInboundProxy(st *stack.Stack, fd int, addrs []netip.Addr, maxConns int) 
 		rejectLog:    log.BasicRateLimitedLogger(time.Second),
 		listenLog:    log.BasicRateLimitedLogger(time.Minute),
 		excludeLog:   log.BasicRateLimitedLogger(time.Minute),
-		sockets:      make(map[hostAddr]*hostSocket),
+		sockets:      make(map[hostAddr]inboundSocket),
 	}
 	for _, a := range addrs {
 		// An IPv4 link-local address can be the only address of a sandbox. IPv6
@@ -241,8 +260,8 @@ func (p *inboundProxy) run(ctx context.Context) {
 		// update must be after this, because a socket that fails during the update
 		// also sets the deadline.
 		p.setRetry(time.Time{})
-		if !p.update(ctx, want) {
-			p.setRetry(time.Now().Add(inboundRetryInterval))
+		if t := p.update(ctx, want); !t.IsZero() {
+			p.setRetry(t)
 		}
 		if ctx.Err() != nil {
 			return
@@ -262,9 +281,6 @@ func (p *inboundProxy) setRetry(t time.Time) {
 func (p *inboundProxy) hostAddrs(ls []listeners.Listener) map[hostAddr]struct{} {
 	addrs := make(map[hostAddr]struct{})
 	for _, l := range ls {
-		if l.UDP {
-			continue
-		}
 		if slices.Contains(p.excludedPorts, l.Port) {
 			p.excludeLog.Warningf("The sandbox listens on port %d, but netgofer does not forward it because of --netgofer-inbound-exclude-ports", l.Port)
 			continue
@@ -284,63 +300,109 @@ func (p *inboundProxy) hostAddrs(ls []listeners.Listener) map[hostAddr]struct{} 
 				p.rejectLog.Warningf("Too many listeners, ignoring port %d and later ones", l.Port)
 				return addrs
 			}
-			addrs[hostAddr{AddrPort: netip.AddrPortFrom(a, l.Port)}] = struct{}{}
+			addrs[hostAddr{AddrPort: netip.AddrPortFrom(a, l.Port), udp: l.UDP}] = struct{}{}
 		}
 	}
 	return addrs
 }
 
 // update opens and closes host sockets so that they match want. It also replaces
-// sockets that failed. It returns false if it could not open all of them.
-func (p *inboundProxy) update(ctx context.Context, want map[hostAddr]struct{}) bool {
+// sockets that failed. It returns when it must run again, or zero if want is
+// complete.
+func (p *inboundProxy) update(ctx context.Context, want map[hostAddr]struct{}) time.Time {
+	var next time.Time
+	now := time.Now()
 	for a, s := range p.sockets {
-		if _, ok := want[a]; !ok || s.isClosed() {
-			_ = s.Close()
+		_, wanted := want[a]
+		u, isUDP := s.(*udpServer)
+		if isUDP && wanted {
+			u.lingerUntil = time.Time{}
+		} else if isUDP && !s.isClosed() && ctx.Err() == nil {
+			if u.lingerUntil.IsZero() {
+				u.lingerUntil = now.Add(udpLinger)
+			}
+			if now.Before(u.lingerUntil) {
+				if next.IsZero() || u.lingerUntil.Before(next) {
+					next = u.lingerUntil
+				}
+				continue
+			}
+		}
+		if !wanted || s.isClosed() {
+			p.socketsMu.Lock()
 			delete(p.sockets, a)
+			p.socketsMu.Unlock()
+			_ = s.Close()
 			log.Debugf("Stopped listening on %v", a)
 		}
 	}
-	ok := true
 	for a := range want {
 		if p.sockets[a] != nil {
 			continue
 		}
-		s, err := p.listen(ctx, a)
+		if len(p.sockets) >= maxHostSockets {
+			// want is not larger than this, so some sockets linger, and next is when
+			// the first of them closes.
+			break
+		}
+		s, serve, err := p.listen(ctx, a)
 		if err != nil {
 			p.listenLog.Warningf("Listening on %v: %v", a, err)
-			ok = false
+			if next.IsZero() {
+				next = now.Add(inboundRetryInterval)
+			}
 			continue
 		}
+		p.socketsMu.Lock()
 		p.sockets[a] = s
+		p.socketsMu.Unlock()
+		// The answer to the first datagram needs the server in the map.
+		p.wg.Go(serve)
 		log.Debugf("Listening on %v", a)
 	}
 	ports := make(map[uint16]struct{})
 	for a := range p.sockets {
-		ports[a.Port()] = struct{}{}
+		if !a.udp {
+			ports[a.Port()] = struct{}{}
+		}
 	}
 	p.conns.setPorts(ports)
-	return ok
+	return next
 }
 
-// listen opens a host socket and starts to forward its traffic.
-func (p *inboundProxy) listen(ctx context.Context, a hostAddr) (*hostSocket, error) {
+// listen opens a host socket. It also returns the function that forwards the
+// traffic of the socket until it is closed.
+func (p *inboundProxy) listen(ctx context.Context, a hostAddr) (inboundSocket, func(), error) {
+	if a.udp {
+		sock, err := listenUDP(a.AddrPort)
+		if err != nil {
+			return nil, nil, err
+		}
+		s := &udpServer{udpHostSocket: sock, p: p, local: a.AddrPort}
+		return s, s.serve, nil
+	}
 	l, err := listenTCP(a.AddrPort)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	p.wg.Go(func() { p.serveTCP(ctx, l, a.AddrPort) })
-	return l.hostSocket, nil
+	return l.hostSocket, func() { p.serveTCP(ctx, l, a.AddrPort) }, nil
+}
+
+// hostSocketEnded makes run replace the host socket s on a, unless run closed it.
+func (p *inboundProxy) hostSocketEnded(a hostAddr, s inboundSocket) {
+	if s.isClosed() {
+		return
+	}
+	p.listenLog.Warningf("The host socket on %v failed", a)
+	_ = s.Close()
+	p.setRetry(time.Now().Add(inboundRetryInterval))
 }
 
 func (p *inboundProxy) serveTCP(ctx context.Context, l *tcpHostListener, dst netip.AddrPort) {
 	for {
 		hostConn, client, err := l.accept()
 		if errors.Is(err, net.ErrClosed) {
-			if !l.isClosed() {
-				p.listenLog.Warningf("The host socket on %v failed", dst)
-				_ = l.Close()
-				p.setRetry(time.Now().Add(inboundRetryInterval))
-			}
+			p.hostSocketEnded(hostAddr{AddrPort: dst}, l)
 			return
 		}
 		if err != nil {
@@ -796,7 +858,7 @@ type connLimiter struct {
 	total int
 	// +checklocks:mu
 	byPort map[uint16]int
-	// ports are the ports that netgofer listens on.
+	// ports are the TCP ports that netgofer listens on.
 	//
 	// +checklocks:mu
 	ports map[uint16]struct{}
@@ -806,7 +868,7 @@ func newConnLimiter(max int) *connLimiter {
 	return &connLimiter{max: max, byPort: make(map[uint16]int)}
 }
 
-// setPorts sets the ports that netgofer listens on.
+// setPorts sets the TCP ports that netgofer listens on.
 func (l *connLimiter) setPorts(ports map[uint16]struct{}) {
 	l.mu.Lock()
 	defer l.mu.Unlock()

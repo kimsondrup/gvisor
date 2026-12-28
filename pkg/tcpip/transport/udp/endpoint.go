@@ -97,6 +97,12 @@ type endpoint struct {
 	// +checklocks:mu
 	boundBindToDevice tcpip.NICID
 	// +checklocks:mu
+	listener stack.EndpointListener
+	// chosePort is true if the application chose the local port.
+	//
+	// +checklocks:mu
+	chosePort bool
+	// +checklocks:mu
 	boundPortFlags ports.Flags
 
 	// +checklocks:mu
@@ -198,6 +204,7 @@ func (e *endpoint) Close() {
 // +checklocks:e.mu
 // +checklocksexclude:e.rcvMu
 func (e *endpoint) closeLocked() {
+	defer e.updateListener()
 	switch state := e.net.State(); state {
 	case transport.DatagramEndpointStateInitial:
 	case transport.DatagramEndpointStateClosed:
@@ -643,6 +650,7 @@ type udpPacketInfo struct {
 func (e *endpoint) Disconnect() tcpip.Error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	defer e.updateListener()
 
 	if e.net.State() != transport.DatagramEndpointStateConnected {
 		return nil
@@ -701,6 +709,7 @@ func (e *endpoint) Disconnect() tcpip.Error {
 func (e *endpoint) Connect(addr tcpip.FullAddress) tcpip.Error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	defer e.updateListener()
 
 	err := e.net.ConnectAndThen(addr, func(netProto tcpip.NetworkProtocolNumber, previousID, nextID stack.TransportEndpointID) tcpip.Error {
 		// ConnectAndThen invokes this callback synchronously while Connect
@@ -780,6 +789,7 @@ func (e *endpoint) Shutdown(flags tcpip.ShutdownFlags) tcpip.Error {
 
 	if flags&tcpip.ShutdownRead != 0 {
 		e.readShutdown = true
+		e.updateListener()
 
 		e.rcvMu.Lock()
 		wasClosed := e.rcvClosed
@@ -902,12 +912,34 @@ func (e *endpoint) Bind(addr tcpip.FullAddress) tcpip.Error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	err := e.bindLocked(addr)
-	if err != nil {
+	if err := e.bindLocked(addr); err != nil {
 		return err
 	}
-
+	e.chosePort = addr.Port != 0
+	e.updateListener()
 	return nil
+}
+
+// updateListener makes the stack's listeners match the current state of e. It must
+// be called after each change of the registration or of readShutdown.
+//
+// An endpoint with a port that the application did not choose is not a listener,
+// because it is a client. A connected endpoint is one, because some servers
+// connect to a client before they answer it.
+//
+// +checklocks:e.mu
+func (e *endpoint) updateListener() {
+	var l stack.Listener
+	if e.chosePort && !e.readShutdown {
+		id := e.net.Info().ID
+		l = stack.NewListener(ProtocolNumber, e.effectiveNetProtos, e.boundBindToDevice, netip.AddrPortFrom(id.Local.Addr(), e.localPort))
+		if peer := id.Remote.Addr(); peer.IsValid() {
+			// Some connected endpoints are registered for both IP versions.
+			l.IPv4 = peer.Is4()
+			l.IPv6 = peer.Is6()
+		}
+	}
+	e.listener.Update(e.stack, l)
 }
 
 // GetLocalAddress returns the address to which the endpoint is bound.

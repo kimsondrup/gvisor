@@ -17,12 +17,14 @@ package net
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/netip"
 	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -64,7 +66,11 @@ const (
 	// connections for the peer to send FIN/RST before disappearing.
 	keepAlivePeriod = 30 * time.Second
 
+	// drainInterval is how often netgofer checks if the sandbox received the last data.
+	drainInterval = 10 * time.Millisecond
+
 	defaultDialTimeout                = 30 * time.Second
+	defaultDrainTimeout               = 10 * time.Second
 	defaultUDPIdleTimeout             = 30 * time.Second
 	maxUDPDatagramSize                = 65535
 	defaultMaxActiveConns             = 4096
@@ -121,7 +127,10 @@ type Netgofer struct {
 	// not zero. Only tests set it.
 	inboundKeepAlive time.Duration
 	// inboundAddrs is a comma-separated list of the addresses of the sandbox.
-	inboundAddrs   string
+	inboundAddrs string
+	// drainTimeout is how long one side of a TCP connection can take no data after
+	// the other side is gone.
+	drainTimeout   time.Duration
 	activeConns    chan struct{}
 	inbound        *inboundProxy
 	egressFilter   *egressfilter.Filter
@@ -573,7 +582,15 @@ func (n *Netgofer) proxyOutboundRequest(ctx context.Context, r *tcp.ForwarderReq
 	defer stopCancel()
 
 	log.Debugf("Dynamically forwarding TCP stream to: %q", originalDst)
-	splice(c, hostConn)
+	host := hostConn
+	if tc, ok := hostConn.(*net.TCPConn); ok {
+		host = &hostTCPConn{Conn: tc, ctx: ctx, tcp: tc}
+	}
+	drainTimeout := n.drainTimeout
+	if drainTimeout <= 0 {
+		drainTimeout = defaultDrainTimeout
+	}
+	splice(outboundTCPConn{TCPConn: c, ctx: ctx, ep: ep, drainTimeout: drainTimeout}, host, drainTimeout)
 	log.Debugf("Dynamic forwarding stream completed")
 }
 
@@ -753,27 +770,181 @@ func closeWrite(c net.Conn) {
 	}
 }
 
-// splice copies data bidirectionally, propagating TCP half-close when
-// one direction reaches EOF and closing both sockets when one direction
-// terminates with an error or both complete. Each proxied connection
-// uses 2 goroutines (incoming and outgoing traffic).
-func splice(c1, c2 net.Conn) {
-	copyOneWay := func(dst, src net.Conn) {
-		_, err := io.Copy(dst, src)
-		if err != nil {
-			_ = dst.Close()
-			_ = src.Close()
-			return
-		}
-		closeWrite(dst)
+// resetter is a connection that can be closed with a reset, so that the peer does
+// not take it for the normal end of the data.
+type resetter interface {
+	reset()
+}
+
+func reset(c net.Conn) {
+	if r, ok := c.(resetter); ok {
+		r.reset()
+	} else {
+		_ = c.Close()
 	}
-	done := make(chan struct{})
+}
+
+// hostTCPConn is a connection to the host network.
+type hostTCPConn struct {
+	net.Conn
+	ctx context.Context
+	tcp *net.TCPConn
+
+	writeMu sync.Mutex
+	// writeErr is the error of the last Write.
+	//
+	// +checklocks:writeMu
+	writeErr error
+}
+
+// Read implements net.Conn. Linux reports a reset only once. If Write got the error,
+// Linux returns EOF here, and Read returns the error instead.
+func (c *hostTCPConn) Read(b []byte) (int, error) {
+	n, err := c.tcp.Read(b)
+	if err != io.EOF || c.tcp.CloseRead() == nil {
+		return n, err
+	}
+	// The connection does not exist anymore, so a Write does not hold the lock for
+	// long. EPIPE means that the peer closed the connection before the reset, or that
+	// a Read got the error.
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if c.writeErr != nil && !errors.Is(c.writeErr, unix.EPIPE) {
+		return n, c.writeErr
+	}
+	return n, err
+}
+
+// Write implements net.Conn.
+func (c *hostTCPConn) Write(b []byte) (int, error) {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	n, err := c.tcp.Write(b)
+	c.writeErr = err
+	return n, err
+}
+
+// CloseWrite implements closeWriter.
+func (c *hostTCPConn) CloseWrite() error {
+	return c.tcp.CloseWrite()
+}
+
+// reset does not wait until the peer received the data that is already written. The
+// application that resets a connection cannot rely on that on Linux either.
+func (c *hostTCPConn) reset() {
+	// If netgofer stops, the host still sends the data that is already written.
+	if c.ctx.Err() == nil {
+		_ = c.tcp.SetLinger(0)
+	}
+	_ = c.tcp.Close()
+}
+
+// outboundTCPConn is a connection to the sandbox.
+type outboundTCPConn struct {
+	*gonet.TCPConn
+	ctx          context.Context
+	ep           tcpip.Endpoint
+	drainTimeout time.Duration
+}
+
+// Read implements net.Conn. Like Linux, netstack reports a reset only once. If Write
+// got the error, netstack returns EOF here, and Read returns an error instead.
+func (c outboundTCPConn) Read(b []byte) (int, error) {
+	n, err := c.TCPConn.Read(b)
+	// After a FIN from the sandbox, a reset leads to StateClose.
+	if err == io.EOF && tcp.EndpointState(c.ep.State()) == tcp.StateError {
+		err = unix.ECONNRESET
+	}
+	return n, err
+}
+
+// reset waits until the sandbox received the data that is already written, because
+// a reset discards the rest. It stops if there is no progress for drainTimeout.
+func (c outboundTCPConn) reset() {
+	ticker := time.NewTicker(drainInterval)
+	defer ticker.Stop()
+	size, progress := 0, time.Now()
+	for {
+		n := c.ep.(*tcp.Endpoint).SendQueueSize()
+		if state := tcp.EndpointState(c.ep.State()); n == 0 || state == tcp.StateError || state == tcp.StateClose {
+			break
+		}
+		if n != size {
+			size, progress = n, time.Now()
+		} else if time.Since(progress) >= c.drainTimeout {
+			break
+		}
+		select {
+		case <-c.ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+	c.ep.Abort()
+}
+
+// errorReader keeps the error of its last Read, because io.Copy does not tell
+// whether an error is from the reader or the writer.
+type errorReader struct {
+	io.Reader
+	// onRead is called after each Read.
+	onRead func()
+	err    error
+}
+
+func (r *errorReader) Read(b []byte) (int, error) {
+	n, err := r.Reader.Read(b)
+	r.err = err
+	r.onRead()
+	return n, err
+}
+
+// splice copies data bidirectionally until both directions end, and then closes
+// both connections. It passes half-closes and resets on. If one connection is gone,
+// the other one still gets the data that came before that, unless it takes no data
+// for drainTimeout. Each proxied connection uses 2 goroutines (incoming and outgoing
+// traffic).
+func splice(sandbox, host net.Conn, drainTimeout time.Duration) {
+	var draining atomic.Bool
+	limitWrites := func(c net.Conn) {
+		_ = c.SetWriteDeadline(time.Now().Add(drainTimeout))
+	}
+	copyOneWay := func(dst, src net.Conn) error {
+		r := &errorReader{Reader: src, onRead: func() {
+			if draining.Load() {
+				limitWrites(dst)
+			}
+		}}
+		_, err := io.Copy(dst, r)
+		switch {
+		case err == nil:
+			closeWrite(dst)
+		case r.err != nil && r.err != io.EOF:
+			// This also ends the other copy.
+			reset(dst)
+		default:
+			// dst is gone. The other copy ends after the data that came from dst
+			// before that, for example an answer to a request that is too large. It
+			// can already be waiting in a write.
+			draining.Store(true)
+			limitWrites(src)
+		}
+		return err
+	}
+	done := make(chan error, 1)
 	go func() {
-		copyOneWay(c2, c1)
-		close(done)
+		done <- copyOneWay(host, sandbox)
 	}()
-	copyOneWay(c1, c2)
-	<-done
-	_ = c1.Close()
-	_ = c2.Close()
+	toSandboxErr := copyOneWay(sandbox, host)
+	toHostErr := <-done
+	if toSandboxErr != nil || toHostErr != nil {
+		// Close would discard data that the sandbox did not receive yet, if there is
+		// data from the sandbox that nobody read.
+		reset(sandbox)
+	}
+	if toHostErr != nil {
+		reset(host)
+	}
+	_ = sandbox.Close()
+	_ = host.Close()
 }

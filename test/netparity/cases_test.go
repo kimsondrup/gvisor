@@ -75,6 +75,8 @@ type testCase struct {
 	onlyClient bool
 	// onlyServer is true if the client must be on Linux.
 	onlyServer bool
+	// twoServers is true if there is also a server on secondAddr.
+	twoServers bool
 	// exits is true if the application exits after the case, so that its sandbox ends.
 	exits bool
 	// serverSends and clientSends are what the network stack of that side must send.
@@ -654,6 +656,9 @@ var testCases = []testCase{
 				}
 				if err != nil {
 					result = "UDP: " + errString(err)
+					if errors.Is(err, os.ErrDeadlineExceeded) {
+						result += fmt.Sprintf(" after %d answers", i)
+					}
 					break
 				}
 			}
@@ -693,6 +698,41 @@ var testCases = []testCase{
 		wantServer: "ok",
 		wantClient: "all data",
 		onlyServer: true,
+	},
+	{
+		// A firewall rule next to the server drops the packets of the client.
+		name:       "tcp/server drops connections",
+		onlyServer: true,
+		server: func(s side) (string, error) {
+			// Without its listener, the server refuses the client when the rule is gone.
+			if err := dropRule("-I", s.addr); err != nil {
+				return "", err
+			}
+			defer dropRule("-D", s.addr)
+			l, err := listenTCP(s.addr)
+			if err != nil {
+				return "", err
+			}
+			defer l.Close()
+			s.ready()
+			l.SetDeadline(time.Now().Add(3 * time.Second))
+			if c, err := l.AcceptTCP(); err == nil {
+				return "connection", c.Close()
+			}
+			return "no connection", nil
+		},
+		client: func(s side) (string, error) {
+			c, err := net.DialTimeout("tcp", s.addr.String(), 2*time.Second)
+			if err != nil {
+				return errString(err), nil
+			}
+			defer c.Close()
+			c.SetDeadline(time.Now().Add(caseTimeout))
+			_, err = c.Read(make([]byte, 1))
+			return "connected, then " + errString(err), nil
+		},
+		wantServer: "no connection",
+		wantClient: "timeout",
 	},
 	{
 		name:        "tcp/no listener",
@@ -920,7 +960,8 @@ var testCases = []testCase{
 	{
 		// The client talks to two servers with one socket.
 		// Inspired by the syscall test SendToAddressOtherThanConnected.
-		name: "udp/two servers",
+		name:       "udp/two servers",
+		twoServers: true,
 		server: func(s side) (string, error) {
 			var conns [2]*net.UDPConn
 			for i := range conns {
@@ -1229,6 +1270,34 @@ func tcpClient(f func(side, *net.TCPConn) string) func(side) (string, error) {
 		defer c.Close()
 		return f(s, c), nil
 	}
+}
+
+// dropRule adds a firewall rule that drops TCP packets to addr if op is "-I", and
+// deletes it if op is "-D".
+func dropRule(op string, addr netip.AddrPort) error {
+	name := "iptables"
+	if addr.Addr().Is6() {
+		name = "ip6tables"
+	}
+	// The sandbox cannot write to the default lock file, and cannot lock /dev/null.
+	lock, err := os.CreateTemp("", "netparity-lock")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(lock.Name())
+	defer lock.Close()
+	var errs []error
+	// The default can be the version for nftables, which does not work in gVisor.
+	for _, name := range []string{name, name + "-legacy"} {
+		cmd := exec.Command(name, op, "INPUT", "-p", "tcp", "-d", addr.Addr().String(), "--dport", fmt.Sprint(addr.Port()), "-j", "DROP")
+		cmd.Env = append(os.Environ(), "XTABLES_LOCKFILE="+lock.Name())
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			return nil
+		}
+		errs = append(errs, fmt.Errorf("%s: %v: %s", name, err, out))
+	}
+	return errors.Join(errs...)
 }
 
 func listenTCP(addr netip.AddrPort) (*net.TCPListener, error) {

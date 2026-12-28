@@ -18,6 +18,7 @@ import (
 	"net/netip"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -26,6 +27,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
@@ -58,6 +60,13 @@ func TestExternalListeners(t *testing.T) {
 }
 
 const netgoferTestTimeout = 10 * time.Second
+
+// netgoferTestAddrs are the addresses of the link to netgofer.
+var netgoferTestAddrs = []netip.Prefix{
+	netip.MustParsePrefix("10.0.0.2/24"),
+	netip.MustParsePrefix("10.0.0.3/24"),
+	netip.MustParsePrefix("2001:db8::2/64"),
+}
 
 // newNetgoferLink returns a stack with a link to netgofer, and the ends of the
 // link and of the listener updates that netgofer has.
@@ -114,7 +123,7 @@ func createNetgoferLink(t *testing.T, killSandbox func(), pcap *os.File) (s *sta
 		FDBasedLinks: []sentryapi.FDBasedLink{{
 			Name:          "eth0",
 			MTU:           1500,
-			Addresses:     []netip.Prefix{netip.MustParsePrefix("10.0.0.2/24")},
+			Addresses:     netgoferTestAddrs,
 			NumChannels:   1,
 			IsPacket:      []bool{false},
 			PreConfigured: true,
@@ -194,6 +203,41 @@ func TestNetgoferLink(t *testing.T) {
 	case <-killed:
 	case <-time.After(netgoferTestTimeout):
 		t.Error("the sandbox still runs without netgofer")
+	}
+}
+
+// TestNetgoferLinkPodClient checks that a sandbox without a default route can
+// reply to all addresses that netgofer gives to clients in the pod.
+func TestNetgoferLinkPodClient(t *testing.T) {
+	s, _, _ := newNetgoferLink(t, func() {})
+	for _, client := range []string{"169.254.77.1", "169.254.77.255", "fd69:254:77::1", "fd69:254:77::ffff"} {
+		addr := netip.MustParseAddr(client)
+		proto := tcpip.NetworkProtocolNumber(ipv4.ProtocolNumber)
+		if addr.Is6() {
+			proto = ipv6.ProtocolNumber
+		}
+		r, err := s.FindRoute(0, netip.Addr{}, addr, proto, false /* multicastLoop */)
+		if err != nil {
+			t.Errorf("FindRoute(%s): %s", addr, err)
+			continue
+		}
+		r.Release()
+	}
+}
+
+// TestNetgoferExitsBeforeStart checks that the start of the sandbox fails with an
+// error that names netgofer if it exits before the root container starts.
+func TestNetgoferExitsBeforeStart(t *testing.T) {
+	l, cleanup, err := createLoader(testConfig(), testSpec())
+	if err != nil {
+		t.Fatalf("createLoader(): %v", err)
+	}
+	defer l.Destroy()
+	defer cleanup()
+	defer l.ctrl.srv.Stop(time.Hour)
+	l.netgoferGone()
+	if err := l.run(); err == nil || !strings.Contains(err.Error(), "netgofer exited") {
+		t.Errorf("run() = %v, want an error about netgofer", err)
 	}
 }
 

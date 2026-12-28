@@ -18,8 +18,10 @@ package integration
 import (
 	"bufio"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -59,6 +61,11 @@ const (
 	// netgoferProxyLoopbackRuntimeSuffix names the runtime installed by the
 	// $(RUNTIME)-netgofer-proxy-loopback target in the Makefile (--netgofer=proxy-loopback).
 	netgoferProxyLoopbackRuntimeSuffix = "-netgofer-proxy-loopback"
+
+	// netgoferInboundRuntimeSuffix names the runtime installed by the
+	// $(RUNTIME)-netgofer-inbound target in the Makefile (--netgofer=proxy
+	// --netgofer-inbound=listeners).
+	netgoferInboundRuntimeSuffix = "-netgofer-inbound"
 
 	// externalUDSSocketPath must match the --network-proxy-path value baked into
 	// that runtime. It is a fixed path rather than a temporary one because the
@@ -504,6 +511,179 @@ func TestNetgoferProxyOutbound(t *testing.T) {
 	if strings.TrimSpace(gotReq) != strings.TrimSpace(wantReq) {
 		t.Errorf("server container received %q, want %q", gotReq, wantReq)
 	}
+}
+
+// TestNetgoferInbound tests that another container can connect to a server in a
+// container that uses --netgofer-inbound=listeners, and that the server sees the
+// address of the client.
+func TestNetgoferInbound(t *testing.T) {
+	if !testutil.ShouldRun(t.Name()) {
+		t.Skipf("Skipping test %q for shard %d of %d", t.Name(), testutil.Partition(), testutil.TotalPartitions())
+	}
+	if testutil.IsRunningWithHostNet() {
+		t.Skip("Netgofer proxy (--netgofer) is only supported with sandbox networking.")
+	}
+
+	ctx := context.Background()
+	server := dockerutil.MakeContainerWithRuntime(ctx, t, netgoferInboundRuntimeSuffix)
+	t.Cleanup(func() { server.CleanUp(ctx) })
+	client := dockerutil.MakeContainer(ctx, t)
+	t.Cleanup(func() { client.CleanUp(ctx) })
+	for _, c := range []*dockerutil.Container{server, client} {
+		if err := c.Spawn(ctx, dockerutil.RunOpts{Image: "basic/alpine"}, "sleep", "infinity"); err != nil {
+			t.Fatalf("docker run failed: %v", err)
+		}
+	}
+	serverIP, err := server.FindIP(ctx, false)
+	if err != nil {
+		t.Fatalf("server.FindIP() failed: %v", err)
+	}
+	clientIP, err := client.FindIP(ctx, false)
+	if err != nil {
+		t.Fatalf("client.FindIP() failed: %v", err)
+	}
+
+	const (
+		port = 8080
+		resp = "netgofer-pong"
+	)
+	connect := func() (string, error) {
+		return client.Exec(ctx, dockerutil.ExecOpts{}, "sh", "-c", fmt.Sprintf("nc -w 10 %s %d </dev/null", serverIP, port))
+	}
+	if out, err := connect(); err == nil {
+		t.Errorf("the client could connect without a server (output: %q)", out)
+	}
+
+	serverDone := make(chan error, 1)
+	go func() {
+		// With -v, nc prints the address of the client.
+		out, err := server.Exec(ctx, dockerutil.ExecOpts{}, "sh", "-c", fmt.Sprintf("echo %s | nc -v -l -p %d 2>/tmp/nc.log", resp, port))
+		if err != nil {
+			err = fmt.Errorf("nc in the server container failed: %w (output: %q)", err, out)
+		}
+		serverDone <- err
+	}()
+	waitForContainerListener(ctx, t, server, port, serverDone)
+
+	// netgofer listens a moment after the server does.
+	var got string
+	if err := testutil.Poll(func() error {
+		var err error
+		got, err = connect()
+		return err
+	}, externalUDSWait); err != nil {
+		t.Fatalf("connecting to the server failed: %v (output: %q)", err, got)
+	}
+	if strings.TrimSpace(got) != resp {
+		t.Errorf("the client received %q, want %q", got, resp)
+	}
+	select {
+	case err := <-serverDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(externalUDSWait):
+		t.Fatal("timed out waiting for the server")
+	}
+	log, err := server.Exec(ctx, dockerutil.ExecOpts{}, "cat", "/tmp/nc.log")
+	if err != nil {
+		t.Fatalf("reading the log of the server failed: %v", err)
+	}
+	if !strings.Contains(log, clientIP.String()) {
+		t.Errorf("the server did not see the client address %s, log: %q", clientIP, log)
+	}
+}
+
+// TestNetgoferInboundRestore tests that a server is reachable again after a
+// restore, which starts a new netgofer. A client from before the checkpoint must
+// notice that its connection ended.
+func TestNetgoferInboundRestore(t *testing.T) {
+	if !testutil.ShouldRun(t.Name()) {
+		t.Skipf("Skipping test %q for shard %d of %d", t.Name(), testutil.Partition(), testutil.TotalPartitions())
+	}
+	if testutil.IsRunningWithHostNet() {
+		t.Skip("Netgofer proxy (--netgofer) is only supported with sandbox networking.")
+	}
+	if !testutil.IsCheckpointSupported() {
+		t.Skip("Checkpoint is not supported.")
+	}
+	dockerutil.EnsureDockerExperimentalEnabled()
+	if !dockerutil.IsRestoreSupported() {
+		t.Skip("Restore is not supported.")
+	}
+
+	ctx := context.Background()
+	server := dockerutil.MakeContainerWithRuntime(ctx, t, netgoferInboundRuntimeSuffix)
+	t.Cleanup(func() { server.CleanUp(ctx) })
+	client := dockerutil.MakeContainer(ctx, t)
+	t.Cleanup(func() { client.CleanUp(ctx) })
+
+	const (
+		port = 8080
+		msg  = "netgofer-pong"
+	)
+	if err := server.Spawn(ctx, dockerutil.RunOpts{Image: "basic/alpine"}, "nc", "-lk", "-p", fmt.Sprint(port), "-e", "cat"); err != nil {
+		t.Fatalf("docker run server failed: %v", err)
+	}
+	if err := client.Spawn(ctx, dockerutil.RunOpts{Image: "basic/alpine"}, "sleep", "infinity"); err != nil {
+		t.Fatalf("docker run client failed: %v", err)
+	}
+	check := func(step string) {
+		t.Helper()
+		serverIP, err := server.FindIP(ctx, false)
+		if err != nil {
+			t.Fatalf("%s: server.FindIP() failed: %v", step, err)
+		}
+		if err := testutil.Poll(func() error {
+			got, err := client.Exec(ctx, dockerutil.ExecOpts{}, "sh", "-c", fmt.Sprintf("echo %s | nc -w 10 %s %d", msg, serverIP, port))
+			if err != nil {
+				return err
+			}
+			if strings.TrimSpace(got) != msg {
+				return fmt.Errorf("the client received %q, want %q", got, msg)
+			}
+			return nil
+		}, externalUDSWait); err != nil {
+			t.Fatalf("%s: %v", step, err)
+		}
+	}
+	check("before the checkpoint")
+
+	serverIP, err := server.FindIP(ctx, false)
+	if err != nil {
+		t.Fatalf("server.FindIP() failed: %v", err)
+	}
+	conn, err := net.Dial("tcp", net.JoinHostPort(serverIP.String(), fmt.Sprint(port)))
+	if err != nil {
+		t.Fatalf("net.Dial() failed: %v", err)
+	}
+	defer conn.Close()
+	buf := make([]byte, len(msg))
+	if err := conn.SetDeadline(time.Now().Add(externalUDSWait)); err != nil {
+		t.Fatalf("SetDeadline() failed: %v", err)
+	}
+	if _, err := io.WriteString(conn, msg); err != nil {
+		t.Fatalf("writing to the server failed: %v", err)
+	}
+	if _, err := io.ReadFull(conn, buf); err != nil {
+		t.Fatalf("reading from the server failed: %v", err)
+	}
+
+	const checkpoint = "test"
+	if err := server.Checkpoint(ctx, checkpoint); err != nil {
+		t.Fatalf("docker checkpoint failed: %v", err)
+	}
+	if err := server.WaitTimeout(ctx, externalUDSWait); err != nil {
+		t.Fatalf("waiting for the server to exit failed: %v", err)
+	}
+	if err := conn.SetDeadline(time.Now().Add(externalUDSWait)); err != nil {
+		t.Fatalf("SetDeadline() failed: %v", err)
+	}
+	if n, err := conn.Read(buf); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Errorf("Read() on the old connection = %d, %v, want EOF or a reset", n, err)
+	}
+	server.RestoreInTest(ctx, t, checkpoint)
+	check("after the restore")
 }
 
 func runCompose(ctx context.Context, composeFile, projectName string, args ...string) (string, error) {

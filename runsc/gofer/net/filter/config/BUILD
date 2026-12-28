@@ -35,6 +35,8 @@ go_test(
     srcs = ["config_test.go"],
     embed = [":config"],
     deps = [
+        "//pkg/abi/linux",
+        "//pkg/bpf",
         "//pkg/seccomp",
         "//runsc/gofer/filter",
         "@org_golang_x_sys//unix:go_default_library",

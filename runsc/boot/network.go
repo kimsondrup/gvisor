@@ -39,6 +39,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
+	"gvisor.dev/gvisor/runsc/boot/listeners"
 	"gvisor.dev/gvisor/runsc/boot/sentryapi"
 	"gvisor.dev/gvisor/runsc/config"
 )
@@ -273,6 +274,14 @@ func (n *Network) CreateLinksAndRoutes(args *sentryapi.CreateLinksAndRoutesArgs,
 				return err
 			}
 			cu.Release()
+
+			if link.IsProxy && args.SendListeners {
+				// The pod can connect to itself without a default route, but netgofer
+				// gives these clients addresses that are not in the network of the pod.
+				routes = append(routes,
+					tcpip.Route{Destination: listeners.HairpinIPv4, NIC: nicID},
+					tcpip.Route{Destination: listeners.HairpinIPv6, NIC: nicID})
+			}
 
 			// Collect the routes from this link.
 			for _, r := range link.Routes {

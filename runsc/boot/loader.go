@@ -274,6 +274,9 @@ type Loader struct {
 	// Loader.releaseStartupHeapWhenIdle.
 	startupHeapReleasePending atomicbitops.Bool
 
+	// netgoferExited is true if the sandbox was killed because netgofer exited.
+	netgoferExited atomicbitops.Bool
+
 	// freeOSMemory is runtimedebug.FreeOSMemory, replaced in tests.
 	freeOSMemory func()
 
@@ -435,8 +438,10 @@ func (l *Loader) stopIfKilled() {
 	}
 }
 
-// killSandbox kills all containers and makes the sandbox exit.
-func (l *Loader) killSandbox() {
+// netgoferGone kills all containers and makes the sandbox exit, because netgofer
+// exited.
+func (l *Loader) netgoferGone() {
+	l.netgoferExited.Store(true)
 	l.k.Kill(linux.WaitStatusTerminationSignal(linux.SIGKILL))
 	l.stopIfKilled()
 }
@@ -1128,7 +1133,7 @@ func (l *Loader) ConfigureNetwork(s inet.Stack) error {
 	n := &Network{
 		Stack:       eps.Stack,
 		Kernel:      l.k,
-		killSandbox: l.killSandbox,
+		killSandbox: l.netgoferGone,
 	}
 	if err := n.CreateLinksAndRoutes(networkArgs, nil); err != nil {
 		return err
@@ -1677,6 +1682,10 @@ func (l *Loader) run() error {
 			)
 			tg, ep.tty, err = l.createContainerProcess(&l.root)
 			if err != nil {
+				if l.netgoferExited.Load() {
+					// err only says that a killed sandbox cannot create a process.
+					return fmt.Errorf("netgofer exited, see its debug log for the reason (%w)", err)
+				}
 				return err
 			}
 			l.startupTimer.Reached("root container created")

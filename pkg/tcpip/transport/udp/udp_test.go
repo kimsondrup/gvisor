@@ -2469,6 +2469,185 @@ func TestSetExperimentOptionIPv6(t *testing.T) {
 	checker.IPv6WithExtHdr(t, v, checker.IPv6ExtHdr(checker.IPv6ExperimentHeader(expval)))
 }
 
+// TestReconnect checks which datagrams an endpoint receives, and that it keeps its
+// port, after it connects again. Connect fails if another endpoint has the same local
+// address and peer, and not both have SO_REUSEPORT. The endpoint must then stay as
+// it was.
+func TestReconnect(t *testing.T) {
+	const (
+		nicID       = 1
+		port        = 53
+		firstPeer   = 1000
+		secondPeer  = 1001
+		unknownPeer = 1002
+	)
+	addr := netip.MustParseAddr("10.0.0.1")
+	for _, tc := range []struct {
+		name string
+		// connect has the peers that the endpoint connects to, one after the other.
+		connect []uint16
+		// taken is set if another endpoint is connected to the last peer until the
+		// last connect has failed.
+		taken bool
+		// want has the peers whose datagrams the endpoint receives.
+		want []uint16
+	}{
+		{name: "bound", connect: []uint16{secondPeer}, want: []uint16{secondPeer}},
+		{name: "bound, taken", connect: []uint16{secondPeer}, taken: true, want: []uint16{firstPeer, secondPeer, unknownPeer}},
+		{name: "connected", connect: []uint16{firstPeer, secondPeer}, want: []uint16{secondPeer}},
+		{name: "connected, taken", connect: []uint16{firstPeer, secondPeer}, taken: true, want: []uint16{firstPeer}},
+		{name: "same peer", connect: []uint16{firstPeer, firstPeer}, want: []uint16{firstPeer}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := stack.New(stack.Options{
+				NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+				TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+			})
+			defer s.Destroy()
+			if err := s.CreateNIC(nicID, loopback.New()); err != nil {
+				t.Fatalf("CreateNIC(): %s", err)
+			}
+			pa := tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: netip.PrefixFrom(addr, 24)}
+			if err := s.AddProtocolAddress(nicID, pa, stack.AddressProperties{}); err != nil {
+				t.Fatalf("AddProtocolAddress(): %s", err)
+			}
+			s.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: nicID}})
+
+			newEndpoint := func(reusePort bool) tcpip.Endpoint {
+				t.Helper()
+				ep, err := s.NewEndpoint(udp.ProtocolNumber, ipv4.ProtocolNumber, new(waiter.Queue))
+				if err != nil {
+					t.Fatalf("NewEndpoint(): %s", err)
+				}
+				t.Cleanup(ep.Close)
+				ep.SocketOptions().SetReusePort(reusePort)
+				return ep
+			}
+			bind := func(port uint16) tcpip.Endpoint {
+				t.Helper()
+				ep := newEndpoint(true)
+				if err := ep.Bind(tcpip.FullAddress{Addr: addr, Port: port}); err != nil {
+					t.Fatalf("Bind(%d): %s", port, err)
+				}
+				return ep
+			}
+			peers := map[uint16]tcpip.Endpoint{firstPeer: bind(firstPeer), secondPeer: bind(secondPeer), unknownPeer: bind(unknownPeer)}
+			last := tcpip.FullAddress{Addr: addr, Port: tc.connect[len(tc.connect)-1]}
+			other := bind(port)
+			if tc.taken {
+				if err := other.Connect(last); err != nil {
+					t.Fatalf("other endpoint: Connect(): %s", err)
+				}
+			} else {
+				other.Close()
+			}
+
+			ep := bind(port)
+			for _, p := range tc.connect[:len(tc.connect)-1] {
+				if err := ep.Connect(tcpip.FullAddress{Addr: addr, Port: p}); err != nil {
+					t.Fatalf("Connect(%d): %s", p, err)
+				}
+			}
+			ep.SocketOptions().SetReusePort(!tc.taken)
+			if err := ep.Connect(last); (err != nil) != tc.taken {
+				t.Fatalf("Connect(%d): got %v, want an error: %t", last.Port, err, tc.taken)
+			}
+			other.Close()
+
+			var got []uint16
+			for _, p := range []uint16{firstPeer, secondPeer, unknownPeer} {
+				to := tcpip.FullAddress{Addr: addr, Port: port}
+				if _, err := peers[p].Write(bytes.NewReader([]byte("x")), tcpip.WriteOptions{To: &to}); err != nil {
+					t.Fatalf("Write() from %d: %s", p, err)
+				}
+				// The loopback NIC delivers datagrams before Write returns.
+				if _, err := ep.Read(io.Discard, tcpip.ReadOptions{}); err == nil {
+					got = append(got, p)
+				}
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("got datagrams from %v, want %v", got, tc.want)
+			}
+
+			if err := newEndpoint(false).Bind(tcpip.FullAddress{Addr: addr, Port: port}); err == nil {
+				t.Error("another endpoint can take the port while the endpoint is open")
+			}
+			ep.Close()
+			if err := newEndpoint(false).Bind(tcpip.FullAddress{Addr: addr, Port: port}); err != nil {
+				t.Errorf("Bind() after Close(): %s", err)
+			}
+		})
+	}
+}
+
+// TestReconnectOtherDevice checks that Connect to the same peer moves an endpoint
+// to the NIC that SO_BINDTODEVICE was set to, and that the endpoint stays on its
+// NIC if Connect fails.
+func TestReconnectOtherDevice(t *testing.T) {
+	addr := netip.MustParseAddr("10.0.0.1")
+	for _, taken := range []bool{false, true} {
+		t.Run(fmt.Sprintf("taken=%t", taken), func(t *testing.T) {
+			s := stack.New(stack.Options{
+				NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+				TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+			})
+			defer s.Destroy()
+			for _, nicID := range []tcpip.NICID{1, 2} {
+				if err := s.CreateNIC(nicID, loopback.New()); err != nil {
+					t.Fatalf("CreateNIC(%d): %s", nicID, err)
+				}
+			}
+			pa := tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: netip.PrefixFrom(addr, 24)}
+			if err := s.AddProtocolAddress(1, pa, stack.AddressProperties{}); err != nil {
+				t.Fatalf("AddProtocolAddress(): %s", err)
+			}
+			s.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: 1}})
+			peer := tcpip.FullAddress{Addr: addr, Port: 1000}
+			connect := func(ep tcpip.Endpoint, device int32) tcpip.Error {
+				t.Helper()
+				if err := ep.SocketOptions().SetBindToDevice(device); err != nil {
+					t.Fatalf("SetBindToDevice(%d): %s", device, err)
+				}
+				return ep.Connect(peer)
+			}
+			newEndpoint := func() tcpip.Endpoint {
+				t.Helper()
+				ep, err := s.NewEndpoint(udp.ProtocolNumber, ipv4.ProtocolNumber, new(waiter.Queue))
+				if err != nil {
+					t.Fatalf("NewEndpoint(): %s", err)
+				}
+				t.Cleanup(ep.Close)
+				ep.SocketOptions().SetReusePort(true)
+				if err := ep.Bind(tcpip.FullAddress{Addr: addr, Port: 53}); err != nil {
+					t.Fatalf("Bind(): %s", err)
+				}
+				return ep
+			}
+			ep, other := newEndpoint(), newEndpoint()
+			if err := connect(ep, 1); err != nil {
+				t.Fatalf("Connect() on NIC 1: %s", err)
+			}
+			if taken {
+				if err := connect(other, 2); err != nil {
+					t.Fatalf("other endpoint: Connect() on NIC 2: %s", err)
+				}
+			}
+			ep.SocketOptions().SetReusePort(!taken)
+			if err := connect(ep, 2); (err != nil) != taken {
+				t.Fatalf("Connect() on NIC 2: got %v, want an error: %t", err, taken)
+			}
+			other.Close()
+
+			id := stack.TransportEndpointID{Local: netip.AddrPortFrom(addr, 53), Remote: netip.AddrPortFrom(addr, peer.Port)}
+			for nicID, want := range map[tcpip.NICID]bool{1: taken, 2: !taken} {
+				if got := s.FindTransportEndpoint(ipv4.ProtocolNumber, udp.ProtocolNumber, id, nicID) != nil; got != want {
+					t.Errorf("NIC %d: endpoint found: %t, want %t", nicID, got, want)
+				}
+			}
+		})
+	}
+}
+
 func TestForwarder(t *testing.T) {
 	c := context.New(t, []stack.TransportProtocolFactory{udp.NewProtocol, icmp.NewProtocol6, icmp.NewProtocol4})
 	defer c.Cleanup()

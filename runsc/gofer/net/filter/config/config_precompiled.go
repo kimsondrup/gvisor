@@ -48,9 +48,11 @@ func optionsToPrecompile() []Options {
 		func(opt Options) []Options {
 			proxy := opt
 			proxy.Mode = ProxyMode
+			inbound := proxy
+			inbound.Inbound = true
 			passt := opt
 			passt.Mode = PasstMode
-			return []Options{proxy, passt}
+			return []Options{proxy, inbound, passt}
 		},
 	} {
 		var newOpts []Options

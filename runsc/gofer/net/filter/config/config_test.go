@@ -23,6 +23,8 @@ import (
 	"testing"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/bpf"
 	"gvisor.dev/gvisor/pkg/seccomp"
 	goferfilter "gvisor.dev/gvisor/runsc/gofer/filter"
 )
@@ -53,6 +55,7 @@ func TestOptionsConfigKey(t *testing.T) {
 				t.Fatalf("invalid mode: %v", opt.Mode)
 			}
 		},
+		"Inbound": func(_ *testing.T, opt *Options) { opt.Inbound = !opt.Inbound },
 		"ExtraRules": func(_ *testing.T, opt *Options) {
 			if len(opt.ExtraRules) == 0 {
 				opt.ExtraRules = []seccomp.SyscallRules{
@@ -237,6 +240,81 @@ func TestRules(t *testing.T) {
 		}
 		if passtRules.Has(sys) {
 			t.Errorf("Rules(Mode: PasstMode).Has(%d) = true, want false", sys)
+		}
+	}
+}
+
+func TestRulesInbound(t *testing.T) {
+	inboundOnly := []uintptr{
+		unix.SYS_ACCEPT4,
+		unix.SYS_BIND,
+		unix.SYS_LISTEN,
+	}
+	instrumentation := goferfilter.InstrumentationFilters()
+	for _, tc := range []struct {
+		opt  Options
+		want bool
+	}{
+		{opt: Options{Mode: ProxyMode}, want: false},
+		{opt: Options{Mode: ProxyMode, Inbound: true}, want: true},
+		{opt: Options{Mode: PasstMode, Inbound: true}, want: false},
+	} {
+		rules, _ := Rules(tc.opt)
+		for _, sys := range inboundOnly {
+			if instrumentation.Has(sys) {
+				continue
+			}
+			if got := rules.Has(sys); got != tc.want {
+				t.Errorf("Rules(%s).Has(%d) = %t, want %t", tc.opt.ConfigKey(), sys, got, tc.want)
+			}
+		}
+	}
+}
+
+// TestInboundFilterArgs checks that the filter allows only the arguments that
+// netgofer uses.
+func TestInboundFilterArgs(t *testing.T) {
+	if isInstrumentationEnabled() {
+		t.Skip("instrumentation allows more syscalls")
+	}
+	rules, denyRules := Rules(Options{Mode: ProxyMode, Inbound: true})
+	program := seccomp.Program{
+		RuleSets: []seccomp.RuleSet{
+			{Rules: denyRules},
+			{Rules: rules, Action: seccomp.Allow},
+		},
+		Options: seccomp.ProgramOptions{DefaultAction: seccomp.KillProcess},
+	}
+	insns, _, err := program.Build()
+	if err != nil {
+		t.Fatalf("Build(): %v", err)
+	}
+	compiled, err := bpf.Compile(insns, true /* optimize */)
+	if err != nil {
+		t.Fatalf("Compile(): %v", err)
+	}
+	for _, tc := range []struct {
+		name  string
+		sysno uintptr
+		args  [6]uint64
+		want  bool
+	}{
+		{"listen", unix.SYS_LISTEN, [6]uint64{3, 4096}, true},
+		{"listen with another backlog", unix.SYS_LISTEN, [6]uint64{3, 4097}, false},
+		{"SO_REUSEADDR", unix.SYS_SETSOCKOPT, [6]uint64{3, unix.SOL_SOCKET, unix.SO_REUSEADDR, 0, 4}, true},
+		{"SO_REUSEADDR with another length", unix.SYS_SETSOCKOPT, [6]uint64{3, unix.SOL_SOCKET, unix.SO_REUSEADDR, 0, 8}, false},
+		{"SO_LINGER", unix.SYS_SETSOCKOPT, [6]uint64{3, unix.SOL_SOCKET, unix.SO_LINGER, 0, 8}, true},
+		{"SO_LINGER with another length", unix.SYS_SETSOCKOPT, [6]uint64{3, unix.SOL_SOCKET, unix.SO_LINGER, 0, 4}, false},
+		{"TCP_NOTSENT_LOWAT", unix.SYS_SETSOCKOPT, [6]uint64{3, unix.IPPROTO_TCP, unix.TCP_NOTSENT_LOWAT, 0, 4}, true},
+		{"TCP_NOTSENT_LOWAT with another length", unix.SYS_SETSOCKOPT, [6]uint64{3, unix.IPPROTO_TCP, unix.TCP_NOTSENT_LOWAT, 0, 8}, false},
+	} {
+		data := linux.SeccompData{Nr: int32(tc.sysno), Arch: seccomp.LINUX_AUDIT_ARCH, Args: tc.args}
+		action, err := bpf.Exec[bpf.NativeEndian](compiled, seccomp.DataAsBPFInput(&data, make([]byte, data.SizeBytes())))
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if got := action == uint32(linux.SECCOMP_RET_ALLOW); got != tc.want {
+			t.Errorf("%s: allowed = %t, want %t", tc.name, got, tc.want)
 		}
 	}
 }

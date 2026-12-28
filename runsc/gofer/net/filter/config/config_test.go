@@ -249,6 +249,8 @@ func TestRulesInbound(t *testing.T) {
 		unix.SYS_ACCEPT4,
 		unix.SYS_BIND,
 		unix.SYS_LISTEN,
+		unix.SYS_RECVFROM,
+		unix.SYS_SENDTO,
 	}
 	instrumentation := goferfilter.InstrumentationFilters()
 	for _, tc := range []struct {
@@ -307,6 +309,13 @@ func TestInboundFilterArgs(t *testing.T) {
 		{"SO_LINGER with another length", unix.SYS_SETSOCKOPT, [6]uint64{3, unix.SOL_SOCKET, unix.SO_LINGER, 0, 4}, false},
 		{"TCP_NOTSENT_LOWAT", unix.SYS_SETSOCKOPT, [6]uint64{3, unix.IPPROTO_TCP, unix.TCP_NOTSENT_LOWAT, 0, 4}, true},
 		{"TCP_NOTSENT_LOWAT with another length", unix.SYS_SETSOCKOPT, [6]uint64{3, unix.IPPROTO_TCP, unix.TCP_NOTSENT_LOWAT, 0, 8}, false},
+		{"recvfrom", unix.SYS_RECVFROM, [6]uint64{3, 0, 65535, 0}, true},
+		{"recvfrom with another length", unix.SYS_RECVFROM, [6]uint64{3, 0, 65536, 0}, false},
+		{"recvfrom with flags", unix.SYS_RECVFROM, [6]uint64{3, 0, 65535, unix.MSG_PEEK}, false},
+		{"sendto IPv4", unix.SYS_SENDTO, [6]uint64{3, 0, 100, 0, 0, unix.SizeofSockaddrInet4}, true},
+		{"sendto IPv6", unix.SYS_SENDTO, [6]uint64{3, 0, 100, 0, 0, unix.SizeofSockaddrInet6}, true},
+		{"sendto without an address", unix.SYS_SENDTO, [6]uint64{3, 0, 100, 0, 0, 0}, false},
+		{"sendto with flags", unix.SYS_SENDTO, [6]uint64{3, 0, 100, unix.MSG_MORE, 0, unix.SizeofSockaddrInet4}, false},
 	} {
 		data := linux.SeccompData{Nr: int32(tc.sysno), Arch: seccomp.LINUX_AUDIT_ARCH, Args: tc.args}
 		action, err := bpf.Exec[bpf.NativeEndian](compiled, seccomp.DataAsBPFInput(&data, make([]byte, data.SizeBytes())))

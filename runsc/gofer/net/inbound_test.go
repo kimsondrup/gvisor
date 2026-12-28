@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/netip"
 	"os"
@@ -34,10 +35,12 @@ import (
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/bpf"
+	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/seccomp"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
+	"gvisor.dev/gvisor/pkg/tcpip/checksum"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/link/loopback"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
@@ -76,9 +79,9 @@ const testHairpinAddr4 = "169.254.77.200"
 
 // enterTestNetwork makes the tests independent of the addresses of the host. It
 // runs the process again in a new network namespace, and gives the loopback
-// interface two external IPv4 addresses, an external IPv6 address, and a
-// link-local address of each version there. If the system does not allow this,
-// the tests that need these addresses are skipped.
+// interface two external addresses and a link-local address of each IP version
+// there. If the system does not allow this, the tests that need these addresses are
+// skipped.
 func enterTestNetwork() error {
 	switch os.Getenv(testNetworkEnv) {
 	case "ready", "none":
@@ -124,7 +127,7 @@ func setUpTestNetwork() error {
 	if err := netlink.LinkSetUp(lo); err != nil {
 		return fmt.Errorf("enabling the loopback interface: %w", err)
 	}
-	for _, a := range []string{"192.0.2.1/32", "192.0.2.2/32", "2001:db8:1::1/128", testLinkLocalAddr4 + "/32", "fe80::1/128"} {
+	for _, a := range []string{"192.0.2.1/32", "192.0.2.2/32", "2001:db8:1::1/128", "2001:db8:1::2/128", testLinkLocalAddr4 + "/32", "fe80::1/128"} {
 		addr, err := netlink.ParseAddr(a)
 		if err != nil {
 			return fmt.Errorf("parsing %s: %w", a, err)
@@ -144,10 +147,12 @@ type inboundTest struct {
 	addr  netip.Addr
 	addr6 netip.Addr
 	fd    int
+	// n is nil if netgofer runs in another process.
+	n *Netgofer
 }
 
-// hostTestAddrs returns the addresses of the host that are not link-local. It
-// skips the test if there is no test network.
+// hostTestAddrs returns the addresses of the host that are not link-local, without
+// those of addHairpinTestAddrs. It skips the test if there is no test network.
 func hostTestAddrs(t *testing.T) []netip.Addr {
 	t.Helper()
 	if os.Getenv(testNetworkEnv) == "none" {
@@ -160,27 +165,34 @@ func hostTestAddrs(t *testing.T) []netip.Addr {
 	var addrs []netip.Addr
 	for _, a := range ifAddrs {
 		p, err := netip.ParsePrefix(a.String())
-		if err == nil && !p.Addr().IsLoopback() && !p.Addr().IsLinkLocalUnicast() {
+		if err == nil && !p.Addr().IsLoopback() && !p.Addr().IsLinkLocalUnicast() && !isHairpin(p.Addr()) {
 			addrs = append(addrs, p.Addr())
 		}
 	}
 	return addrs
 }
 
-// setupInboundTest gives st the first address of the host for each IP version.
+// podTestAddrs returns the first address of the host for each IP version.
+func podTestAddrs(t *testing.T) (addr, addr6 netip.Addr) {
+	t.Helper()
+	for _, a := range hostTestAddrs(t) {
+		if a.Is4() && !addr.IsValid() {
+			addr = a
+		} else if a.Is6() && !addr6.IsValid() {
+			addr6 = a
+		}
+	}
+	if !addr.IsValid() || !addr6.IsValid() {
+		t.Fatal("the host does not have an external IPv4 and IPv6 address")
+	}
+	return addr, addr6
+}
+
+// setupInboundTest gives st the addresses of podTestAddrs.
 func setupInboundTest(t *testing.T, st *stack.Stack, fd int) *inboundTest {
 	t.Helper()
 	it := &inboundTest{st: st, fd: fd}
-	for _, a := range hostTestAddrs(t) {
-		if a.Is4() && !it.addr.IsValid() {
-			it.addr = a
-		} else if a.Is6() && !it.addr6.IsValid() {
-			it.addr6 = a
-		}
-	}
-	if !it.addr.IsValid() || !it.addr6.IsValid() {
-		t.Fatal("the host does not have an external IPv4 and IPv6 address")
-	}
+	it.addr, it.addr6 = podTestAddrs(t)
 	for _, a := range []netip.Addr{it.addr, it.addr6} {
 		if !a.IsValid() {
 			continue
@@ -212,7 +224,9 @@ func newInboundTest(t *testing.T, n *Netgofer) *inboundTest {
 	if n.inboundAddrs == "" {
 		n.inboundAddrs = allTestAddrs(t)
 	}
-	return setupInboundTest(t, startInProcessProxy(t, n), fds[1])
+	it := setupInboundTest(t, startInProcessProxy(t, n), fds[1])
+	it.n = n
+	return it
 }
 
 // allTestAddrs returns a value of --inbound-addrs with all addresses of the host
@@ -494,6 +508,33 @@ func TestConnLimiter(t *testing.T) {
 	}
 }
 
+// TestInboundUDPPortsKeepNoConns checks that UDP ports do not keep connections
+// free, because they never need them.
+func TestInboundUDPPortsKeepNoConns(t *testing.T) {
+	const maxConns = 16
+	it := newInboundTest(t, &Netgofer{maxActiveConns: maxConns})
+	tcpPort := freePort(t)
+	it.serve(t, tcpPort, func(c net.Conn) { _, _ = io.Copy(c, c) })
+	ls := []listeners.Listener{{Port: tcpPort, IPv4: true}}
+	for range maxConns / 2 {
+		ls = append(ls, listeners.Listener{UDP: true, Port: freePort(t), IPv4: true})
+	}
+	it.send(t, listeners.Marshal(ls))
+	open := 0
+	for range maxConns {
+		c := dial(t, it.addr, tcpPort)
+		_, _ = c.Write([]byte("x"))
+		if _, err := io.ReadFull(c, make([]byte, 1)); err != nil {
+			break
+		}
+		open++
+	}
+	// One port alone can use all but an eighth of the limit.
+	if want := maxConns - maxConns/8; open < want {
+		t.Errorf("the TCP port has %d connections, want at least %d", open, want)
+	}
+}
+
 // TestInboundExcludedPort checks that netgofer never listens on an excluded port.
 // TestConnLimiterManyPorts checks that a port can have a connection after clients
 // filled all other ports.
@@ -572,6 +613,7 @@ func TestInboundExcludedPort(t *testing.T) {
 	}
 	got := p.hostAddrs([]listeners.Listener{
 		{Port: 15008, IPv4: true},
+		{Port: 15008, IPv4: true, UDP: true},
 		{Port: 8080, IPv4: true},
 	})
 	want := hostAddr{AddrPort: netip.AddrPortFrom(testClientAddr4, 8080)}
@@ -606,6 +648,12 @@ func TestInboundPortInUse(t *testing.T) {
 // dead.
 func TestInboundPollerError(t *testing.T) {
 	if os.Getenv("NETGOFER_POLLER_CHILD") == "1" {
+		// The Go runtime exits if it cannot start its poller, so start it now.
+		s, err := listenUDP(netip.MustParseAddrPort("127.0.0.1:0"))
+		if err != nil {
+			t.Fatalf("listenUDP(): %v", err)
+		}
+		_ = s.Close()
 		// Fail like with too many watches (fs.epoll.max_user_watches).
 		if err := seccomp.SetFilter([]bpf.Instruction{
 			bpf.Stmt(bpf.Ld|bpf.Abs|bpf.W, 0), // Syscall number.
@@ -619,11 +667,15 @@ func TestInboundPollerError(t *testing.T) {
 			_ = l.Close()
 			t.Error("listenTCP() succeeded")
 		}
+		if s, err := listenUDP(netip.MustParseAddrPort("127.0.0.1:0")); err == nil {
+			_ = s.Close()
+			t.Error("listenUDP() succeeded")
+		}
 		fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
 		if err != nil {
 			t.Fatalf("unix.Socketpair(): %v", err)
 		}
-		if _, err := newInboundProxy(newLoopbackStack(t), fds[0], nil, 1); err == nil {
+		if _, err := newInboundProxy(newLoopbackStack(t), fds[0], nil, nil, 1); err == nil {
 			t.Error("newInboundProxy() succeeded")
 		}
 		return
@@ -724,7 +776,7 @@ func localAddr(t *testing.T, s *hostSocket) netip.AddrPort {
 // TestInboundListenOnOutboundPort checks that the sandbox can listen on a port that
 // an outbound connection of netgofer uses.
 func TestInboundListenOnOutboundPort(t *testing.T) {
-	it, peerAddr := newInboundPeerTest(t)
+	it, peerAddr := newInboundPeerTest(t, &Netgofer{})
 	l, err := net.Listen("tcp4", netip.AddrPortFrom(peerAddr, 0).String())
 	if err != nil {
 		t.Fatalf("net.Listen(): %v", err)
@@ -758,17 +810,305 @@ func TestInboundInvalidMessage(t *testing.T) {
 	dial(t, it.addr, port)
 }
 
-// newInboundPeerTest returns an inboundTest and an address of another peer. The
-// peer uses an address of this host, which the default egress filter blocks.
-func newInboundPeerTest(t *testing.T) (*inboundTest, netip.Addr) {
+// serveUDP returns a sandbox socket that echoes datagrams on port.
+func (it *inboundTest) serveUDP(t *testing.T, port uint16) *gonet.UDPConn {
 	t.Helper()
-	filter, err := egressfilter.New(egressfilter.Options{LocalAddrs: []netip.Addr{}})
+	server, err := gonet.DialUDP(it.st, &tcpip.FullAddress{NIC: 1, Port: port}, nil, ipv6.ProtocolNumber)
 	if err != nil {
+		t.Fatalf("gonet.DialUDP(): %v", err)
+	}
+	t.Cleanup(func() { _ = server.Close() })
+	go func() {
+		buf := make([]byte, math.MaxUint16)
+		for {
+			n, from, err := server.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			_, _ = server.WriteTo(buf[:n], from)
+		}
+	}()
+	it.send(t, listeners.Marshal([]listeners.Listener{{UDP: true, Port: port, IPv4: true, IPv6: true}}))
+	return server
+}
+
+// dialUDP returns a socket of a client outside the pod that sends to dst.
+func dialUDP(t *testing.T, dst netip.AddrPort) *net.UDPConn {
+	t.Helper()
+	src := netip.AddrPortFrom(peerTestAddr(t, dst.Addr()), 0)
+	c, err := net.DialUDP("udp", net.UDPAddrFromAddrPort(src), net.UDPAddrFromAddrPort(dst))
+	if err != nil {
+		t.Fatalf("net.DialUDP(): %v", err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	return c
+}
+
+// udpEcho sends a datagram from outside the pod to addr until it comes back.
+func udpEcho(t *testing.T, addr netip.AddrPort) {
+	t.Helper()
+	c := dialUDP(t, addr)
+	defer c.Close()
+	buf := make([]byte, 100)
+	for deadline := time.Now().Add(inboundTestTimeout); ; {
+		// Datagrams are lost until netgofer has a socket.
+		_, _ = c.Write([]byte("ping"))
+		_ = c.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+		n, err := c.Read(buf)
+		if err == nil {
+			if got := string(buf[:n]); got != "ping" {
+				t.Errorf("Read() = %q, want %q", got, "ping")
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("Read(): %v", err)
+		}
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+}
+
+func TestInboundUDP(t *testing.T) {
+	it, _ := newInboundPeerTest(t, &Netgofer{})
+	port := freePort(t)
+	it.serveUDP(t, port)
+	udpEcho(t, netip.AddrPortFrom(it.addr, port))
+	udpEcho(t, netip.AddrPortFrom(it.addr6, port))
+}
+
+// rawSandbox is a sandbox without a stack. It can send any packet.
+type rawSandbox struct {
+	// udsFD is the socket for packets, and listenersFD the one for listeners.
+	udsFD, listenersFD int
+}
+
+func newRawSandbox(t *testing.T, n *Netgofer) *rawSandbox {
+	t.Helper()
+	uds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("unix.Socketpair(): %v", err)
+	}
+	ls, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("unix.Socketpair(): %v", err)
+	}
+	n.udsFD, n.listenersFD = uds[0], ls[0]
+	setPodAddrs(t, n)
+	n.disableSeccomp, n.ready = true, make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		n.runProxyMode(&config.Config{RXChecksumOffload: true})
+	}()
+	t.Cleanup(func() {
+		_ = unix.Close(ls[1])
+		_ = unix.Close(uds[1])
+		<-done
+	})
+	<-n.ready
+	return &rawSandbox{udsFD: uds[1], listenersFD: ls[1]}
+}
+
+// listenUDP makes netgofer forward datagrams for port.
+func (s *rawSandbox) listenUDP(t *testing.T, port uint16) {
+	t.Helper()
+	if _, err := unix.Write(s.listenersFD, listeners.Marshal([]listeners.Listener{{UDP: true, Port: port, IPv4: true, IPv6: true}})); err != nil {
+		t.Fatalf("Write(): %v", err)
+	}
+	waitForHostUDP(t, port)
+}
+
+// sendUDP sends a datagram.
+func (s *rawSandbox) sendUDP(t *testing.T, src, dst netip.AddrPort, payload string) {
+	t.Helper()
+	udpLen := header.UDPMinimumSize + len(payload)
+	var pkt []byte
+	if dst.Addr().Is4() {
+		pkt = make([]byte, header.IPv4MinimumSize+udpLen)
+		ip := header.IPv4(pkt)
+		ip.Encode(&header.IPv4Fields{TotalLength: uint16(len(pkt)), TTL: 64, Protocol: uint8(header.UDPProtocolNumber), SrcAddr: src.Addr(), DstAddr: dst.Addr()})
+		ip.SetChecksum(^ip.CalculateChecksum())
+	} else {
+		pkt = make([]byte, header.IPv6MinimumSize+udpLen)
+		header.IPv6(pkt).Encode(&header.IPv6Fields{PayloadLength: uint16(udpLen), TransportProtocol: header.UDPProtocolNumber, HopLimit: 64, SrcAddr: src.Addr(), DstAddr: dst.Addr()})
+	}
+	hdr := header.UDP(pkt[len(pkt)-udpLen:])
+	hdr.Encode(&header.UDPFields{SrcPort: src.Port(), DstPort: dst.Port(), Length: uint16(udpLen)})
+	copy(hdr.Payload(), payload)
+	xsum := header.PseudoHeaderChecksum(header.UDPProtocolNumber, src.Addr(), dst.Addr(), uint16(udpLen))
+	hdr.SetChecksum(^hdr.CalculateChecksum(checksum.Checksum([]byte(payload), xsum)))
+	if _, err := unix.Write(s.udsFD, pkt); err != nil {
+		t.Fatalf("Write(): %v", err)
+	}
+}
+
+// TestInboundUDPForbiddenDestinations checks that the sandbox cannot use the port
+// of a server to send to addresses that the egress filter rejects.
+func TestInboundUDPForbiddenDestinations(t *testing.T) {
+	addr, addr6 := podTestAddrs(t)
+	peerAddr := peerTestAddr(t, addr)
+	// These receive datagrams for all addresses of the host.
+	c4, err := net.ListenUDP("udp4", nil)
+	if err != nil {
+		t.Fatalf("net.ListenUDP(): %v", err)
+	}
+	defer c4.Close()
+	c6, err := net.ListenUDP("udp6", nil)
+	if err != nil {
+		t.Fatalf("net.ListenUDP(): %v", err)
+	}
+	defer c6.Close()
+	port4, port6 := c4.LocalAddr().(*net.UDPAddr).AddrPort().Port(), c6.LocalAddr().(*net.UDPAddr).AddrPort().Port()
+	s := newRawSandbox(t, &Netgofer{})
+	addHairpinTestAddrs(t)
+	port := freePort(t)
+	s.listenUDP(t, port)
+
+	for _, dst := range []string{"127.0.0.1", "127.1.2.3", addr.String(), testLinkLocalAddr4, testHairpinAddr4, "0.0.0.0", "0.0.0.1", "255.255.255.255", "224.0.0.1"} {
+		s.sendUDP(t, netip.AddrPortFrom(addr, port), netip.AddrPortFrom(netip.MustParseAddr(dst), port4), dst)
+	}
+	for _, dst := range []string{"::1", addr6.String(), "fe80::1", testHairpinAddr6, "::", "ff02::1", "::ffff:127.0.0.1", "::ffff:" + addr.String(), "::ffff:" + peerAddr.String()} {
+		for _, dstPort := range []uint16{port4, port6} {
+			s.sendUDP(t, netip.AddrPortFrom(addr6, port), netip.AddrPortFrom(netip.MustParseAddr(dst), dstPort), dst)
+		}
+	}
+	// The host must not send from an address that it does not have.
+	falseAddr := netip.MustParseAddr("198.51.100.77")
+	s.sendUDP(t, netip.AddrPortFrom(falseAddr, port), netip.AddrPortFrom(peerAddr, port4), "false source")
+	s.sendUDP(t, netip.AddrPortFrom(addr, port), netip.AddrPortFrom(peerAddr, port4), "allowed")
+
+	// netgofer handles the packets in order.
+	buf := make([]byte, 100)
+	_ = c4.SetReadDeadline(time.Now().Add(inboundTestTimeout))
+	for allowed, falseSource := false, false; !allowed || !falseSource; {
+		n, from, err := c4.ReadFromUDPAddrPort(buf)
+		if err != nil {
+			t.Fatalf("ReadFrom(): %v", err)
+		}
+		switch got := string(buf[:n]); got {
+		case "allowed":
+			allowed = true
+			if from != netip.AddrPortFrom(addr, port) {
+				t.Errorf("received %q from %v", got, from)
+			}
+		case "false source":
+			falseSource = true
+			if from.Addr() == falseAddr || from.Port() == port {
+				t.Errorf("received %q from %v", got, from)
+			}
+		default:
+			t.Errorf("received the datagram to %s", got)
+		}
+	}
+	_ = c6.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+	if n, _, err := c6.ReadFromUDPAddrPort(buf); err == nil {
+		t.Errorf("received the datagram to %s", buf[:n])
+	}
+}
+
+// TestInboundUDPSizes checks the smallest and largest datagrams that fit into a
+// packet.
+func TestInboundUDPSizes(t *testing.T) {
+	it, _ := newInboundPeerTest(t, &Netgofer{})
+	port := freePort(t)
+	it.serveUDP(t, port)
+	for _, tc := range []struct {
+		addr netip.Addr
+		max  int
+	}{
+		{addr: it.addr, max: DefaultMTU - header.IPv4MinimumSize - header.UDPMinimumSize},
+		{addr: it.addr6, max: DefaultMTU - header.IPv6MinimumSize - header.UDPMinimumSize},
+	} {
+		dst := netip.AddrPortFrom(tc.addr, port)
+		udpEcho(t, dst)
+		c := dialUDP(t, dst)
+		_ = c.SetDeadline(time.Now().Add(inboundTestTimeout))
+		buf := make([]byte, DefaultMTU)
+		for _, size := range []int{0, 1, tc.max} {
+			want := bytes.Repeat([]byte("x"), size)
+			if _, err := c.Write(want); err != nil {
+				t.Fatalf("Write(): %v", err)
+			}
+			if n, err := c.Read(buf); err != nil || !bytes.Equal(buf[:n], want) {
+				t.Errorf("%v: Read() = %d bytes, %v, want %d", tc.addr, n, err, size)
+			}
+		}
+	}
+}
+
+// TestInboundUDPFullLink checks that a port still works after the socket to the
+// sandbox was full.
+func TestInboundUDPFullLink(t *testing.T) {
+	s := newRawSandbox(t, &Netgofer{})
+	addr, _ := podTestAddrs(t)
+	port := freePort(t)
+	s.listenUDP(t, port)
+	c := dialUDP(t, netip.AddrPortFrom(addr, port))
+	buf := make([]byte, maxUDPDatagramSize)
+	// received reads all packets from netgofer, and reports whether there is one.
+	received := func() bool {
+		ok := false
+		for {
+			if _, _, err := unix.Recvfrom(s.udsFD, buf, unix.MSG_DONTWAIT); err != nil {
+				return ok
+			}
+			ok = true
+		}
+	}
+	waitForPacket := func(timeout time.Duration) {
+		t.Helper()
+		for deadline := time.Now().Add(timeout); !received(); time.Sleep(time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("no datagram after %v", timeout)
+			}
+			_, _ = c.Write([]byte("x"))
+		}
+	}
+	waitForPacket(inboundTestTimeout)
+	for i := range 2000 {
+		_, _ = c.Write([]byte("x"))
+		if i%50 == 0 {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	waitForPacket(time.Second)
+}
+
+// peerTestAddr returns an address of the host with the IP version of addr that
+// podTestAddrs does not return.
+func peerTestAddr(t *testing.T, addr netip.Addr) netip.Addr {
+	t.Helper()
+	for _, a := range hostTestAddrs(t) {
+		if a.Is4() == addr.Is4() && a != addr {
+			return a
+		}
+	}
+	t.Fatalf("the host has no other address like %v", addr)
+	return netip.Addr{}
+}
+
+// setPodAddrs makes n use only the addresses of podTestAddrs, so that clients with
+// the other addresses of this host are outside the pod. The default egress filter
+// blocks all addresses of this host.
+func setPodAddrs(t *testing.T, n *Netgofer) {
+	t.Helper()
+	addr, addr6 := podTestAddrs(t)
+	var err error
+	if n.egressFilter, err = egressfilter.New(egressfilter.Options{LocalAddrs: []netip.Addr{addr, addr6}}); err != nil {
 		t.Fatalf("egressfilter.New(): %v", err)
 	}
-	addr, peerAddr := twoHostTestAddrs(t)
-	it := newInboundTest(t, &Netgofer{egressFilter: filter, inboundAddrs: addr.String()})
-	return it, peerAddr
+	n.inboundAddrs = addr.String() + "," + addr6.String()
+}
+
+// newInboundPeerTest returns an inboundTest for clients outside the pod, and the
+// IPv4 address of such a client.
+func newInboundPeerTest(t *testing.T, n *Netgofer) (*inboundTest, netip.Addr) {
+	t.Helper()
+	setPodAddrs(t, n)
+	it := newInboundTest(t, n)
+	return it, peerTestAddr(t, it.addr)
 }
 
 // twoHostTestAddrs returns the address that setupInboundTest uses and another
@@ -854,7 +1194,7 @@ func TestHairpinAddrs(t *testing.T) {
 // TestInboundTCPClientAddr checks that the sandbox sees the address of the
 // client.
 func TestInboundTCPClientAddr(t *testing.T) {
-	it, peerAddr := newInboundPeerTest(t)
+	it, peerAddr := newInboundPeerTest(t, &Netgofer{})
 	port := freePort(t)
 	it.serve(t, port, func(c net.Conn) {
 		_, _ = io.WriteString(c, c.RemoteAddr().String())
@@ -871,6 +1211,93 @@ func TestInboundTCPClientAddr(t *testing.T) {
 	_ = c.SetDeadline(time.Now().Add(inboundTestTimeout))
 	if got, err := io.ReadAll(c); err != nil || string(got) != c.LocalAddr().String() {
 		t.Errorf("sandbox sees client %q, %v, want %v", got, err, c.LocalAddr())
+	}
+}
+
+// waitForHostUDP waits until netgofer has a UDP socket with the given port.
+func waitForHostUDP(t *testing.T, port uint16) {
+	t.Helper()
+	local := fmt.Sprintf(":%04X ", port)
+	for deadline := time.Now().Add(inboundTestTimeout); ; time.Sleep(time.Millisecond) {
+		sockets, err := os.ReadFile("/proc/self/net/udp")
+		if err != nil {
+			t.Fatalf("os.ReadFile(): %v", err)
+		}
+		if strings.Contains(string(sockets), local) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("netgofer has no UDP socket with port %d", port)
+		}
+	}
+}
+
+// waitForUDPServer waits until netgofer has a udpServer for local, or none if open
+// is false.
+func (it *inboundTest) waitForUDPServer(t *testing.T, local netip.AddrPort, open bool) {
+	t.Helper()
+	for deadline := time.Now().Add(inboundTestTimeout); (it.n.inbound.udpServer(local) != nil) != open; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("netgofer has a server for %v: %t, want %t", local, !open, open)
+		}
+	}
+}
+
+// TestInboundUDPSamePort checks datagrams between two peers that both use their
+// listening port, whichever of them sends first.
+func TestInboundUDPSamePort(t *testing.T) {
+	for _, sandboxFirst := range []bool{true, false} {
+		t.Run(fmt.Sprintf("sandboxFirst=%v", sandboxFirst), func(t *testing.T) {
+			it, peerAddr := newInboundPeerTest(t, &Netgofer{})
+			port := freePort(t)
+			it.serveUDP(t, port)
+			udpEcho(t, netip.AddrPortFrom(it.addr, port))
+
+			sandbox, err := gonet.DialUDP(it.st, &tcpip.FullAddress{NIC: 1, Port: port + 1}, nil, ipv4.ProtocolNumber)
+			if err != nil {
+				t.Fatalf("gonet.DialUDP(): %v", err)
+			}
+			defer sandbox.Close()
+			sandboxAddr, peerAddrPort := netip.AddrPortFrom(it.addr, port+1), netip.AddrPortFrom(peerAddr, port+1)
+			it.send(t, listeners.Marshal([]listeners.Listener{
+				{UDP: true, Port: port, IPv4: true},
+				{UDP: true, Port: port + 1, Addr: it.addr, IPv4: true},
+			}))
+			waitForHostUDP(t, port+1)
+			peer, err := net.ListenUDP("udp4", net.UDPAddrFromAddrPort(peerAddrPort))
+			if err != nil {
+				t.Fatalf("net.ListenUDP(): %v", err)
+			}
+			defer peer.Close()
+
+			deadline := time.Now().Add(inboundTestTimeout)
+			_ = peer.SetReadDeadline(deadline)
+			_ = sandbox.SetReadDeadline(deadline)
+			toPeer := func() {
+				t.Helper()
+				if _, err := sandbox.WriteTo([]byte("x"), net.UDPAddrFromAddrPort(peerAddrPort)); err != nil {
+					t.Fatalf("WriteTo(): %v", err)
+				}
+				if _, from, err := peer.ReadFromUDPAddrPort(make([]byte, 1)); err != nil || from != sandboxAddr {
+					t.Fatalf("peer received from %v, %v, want %v", from, err, sandboxAddr)
+				}
+			}
+			toSandbox := func() {
+				t.Helper()
+				if _, err := peer.WriteToUDPAddrPort([]byte("x"), sandboxAddr); err != nil {
+					t.Fatalf("WriteTo(): %v", err)
+				}
+				if _, from, err := sandbox.ReadFrom(make([]byte, 1)); err != nil || from.String() != peerAddrPort.String() {
+					t.Fatalf("sandbox received from %v, %v, want %v", from, err, peerAddrPort)
+				}
+			}
+			if sandboxFirst {
+				toPeer()
+			}
+			toSandbox()
+			toPeer()
+			toSandbox()
+		})
 	}
 }
 
@@ -1668,6 +2095,54 @@ func TestInboundSocketOptions(t *testing.T) {
 	}
 }
 
+// TestInboundUDPManyClients checks that UDP clients need no goroutines and do not
+// use the limit for connections.
+func TestInboundUDPManyClients(t *testing.T) {
+	it, _ := newInboundPeerTest(t, &Netgofer{maxActiveConns: 1})
+	port, silentPort, tcpPort := freePort(t), freePort(t), freePort(t)
+	it.serveUDP(t, port)
+	silent, err := gonet.DialUDP(it.st, &tcpip.FullAddress{NIC: 1, Port: silentPort}, nil, ipv6.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("gonet.DialUDP(): %v", err)
+	}
+	defer silent.Close()
+	it.serve(t, tcpPort, func(c net.Conn) {
+		_, _ = c.Write([]byte("x"))
+		_ = c.Close()
+	})
+	it.send(t, listeners.Marshal([]listeners.Listener{
+		{UDP: true, Port: port, IPv4: true},
+		{UDP: true, Port: silentPort, IPv4: true},
+		{Port: tcpPort, IPv4: true},
+	}))
+	dst := netip.AddrPortFrom(it.addr, port)
+	udpEcho(t, dst)
+	udpEcho(t, dst)
+
+	const clients = 500
+	before := runtime.NumGoroutine()
+	buf := make([]byte, 100)
+	for i := range clients {
+		c := dialUDP(t, netip.AddrPortFrom(it.addr, silentPort))
+		for deadline := time.Now().Add(inboundTestTimeout); ; {
+			_, _ = c.Write([]byte("x"))
+			_ = silent.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+			if _, _, err := silent.ReadFrom(buf); err == nil {
+				break
+			} else if time.Now().After(deadline) {
+				t.Fatalf("client %d: ReadFrom(): %v", i, err)
+			}
+		}
+	}
+	if after := runtime.NumGoroutine(); after > before+clients/10 {
+		t.Errorf("%d clients increased the number of goroutines from %d to %d", clients, before, after)
+	}
+	udpEcho(t, dst)
+	if got, err := io.ReadAll(dial(t, it.addr, tcpPort)); err != nil || string(got) != "x" {
+		t.Errorf("ReadAll() = %q, %v, want %q", got, err, "x")
+	}
+}
+
 // TestInboundLargeBuffers checks which connections get large buffers, and that
 // other connections can use them later.
 func TestInboundLargeBuffers(t *testing.T) {
@@ -1738,6 +2213,307 @@ func TestInboundLargeBuffers(t *testing.T) {
 	}
 }
 
+func TestUDPClientAllowed(t *testing.T) {
+	p := &inboundProxy{hairpins: hairpinAddrs([]netip.Addr{
+		netip.MustParseAddr("10.0.0.2"),
+		netip.MustParseAddr("10.0.0.3"),
+		netip.MustParseAddr("fd00::2"),
+	})}
+	for a, want := range map[string]bool{
+		"10.0.0.1":         true,
+		"fd00::1":          true,
+		"10.0.0.2":         false,
+		"10.0.0.3":         false,
+		"fd00::2":          false,
+		"127.0.0.1":        false,
+		"::1":              false,
+		testLinkLocalAddr4: false,
+		"fe80::1":          false,
+		testHairpinAddr4:   false,
+		testHairpinAddr6:   false,
+	} {
+		if got := p.udpClientAllowed(netip.MustParseAddr(a)); got != want {
+			t.Errorf("udpClientAllowed(%s) = %t, want %t", a, got, want)
+		}
+	}
+}
+
+// TestInboundUDPSpecialClientAddrs checks that the sandbox gets no datagrams from
+// clients that it cannot answer, and that clients outside the pod still work.
+func TestInboundUDPSpecialClientAddrs(t *testing.T) {
+	// A sandbox with a stack also drops some of these datagrams itself.
+	s := newRawSandbox(t, &Netgofer{})
+	addHairpinTestAddrs(t)
+	addr, addr6 := podTestAddrs(t)
+	port := freePort(t)
+	if err := unix.SetsockoptTimeval(s.udsFD, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &unix.Timeval{Usec: 50_000}); err != nil {
+		t.Fatalf("SetsockoptTimeval(): %v", err)
+	}
+	s.listenUDP(t, port)
+	buf := make([]byte, DefaultMTU)
+	// sendAllowed sends from outside the pod until the sandbox receives a datagram,
+	// so netgofer has also handled all earlier ones to dst.
+	sendAllowed := func(dst netip.AddrPort) {
+		t.Helper()
+		c := dialUDP(t, dst)
+		for deadline := time.Now().Add(inboundTestTimeout); ; {
+			_, _ = c.Write([]byte("allowed"))
+			n, err := unix.Read(s.udsFD, buf)
+			if err == nil {
+				if !bytes.HasSuffix(buf[:n], []byte("allowed")) {
+					t.Errorf("the sandbox received the packet %x", buf[:n])
+				}
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("Read(): %v", err)
+			}
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		client net.UDPAddr
+		dst    netip.Addr
+	}{
+		{name: "IPv4 address of the pod", client: net.UDPAddr{IP: addr.AsSlice()}, dst: addr},
+		{name: "IPv6 address of the pod", client: net.UDPAddr{IP: addr6.AsSlice()}, dst: addr6},
+		{name: "IPv4 loopback", client: net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}, dst: addr},
+		{name: "IPv4 link-local", client: net.UDPAddr{IP: net.ParseIP(testLinkLocalAddr4)}, dst: addr},
+		{name: "IPv6 link-local", client: net.UDPAddr{IP: net.ParseIP("fe80::1"), Zone: "lo"}, dst: addr6},
+		{name: "IPv4 hairpin", client: net.UDPAddr{IP: net.ParseIP(testHairpinAddr4)}, dst: addr},
+		{name: "IPv6 hairpin", client: net.UDPAddr{IP: net.ParseIP(testHairpinAddr6)}, dst: addr6},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dst := netip.AddrPortFrom(tc.dst, port)
+			// netgofer can still be opening one of its host sockets.
+			sendAllowed(dst)
+			c, err := net.DialUDP("udp", &tc.client, net.UDPAddrFromAddrPort(dst))
+			if err != nil {
+				t.Fatalf("net.DialUDP(): %v", err)
+			}
+			defer c.Close()
+			if _, err := c.Write([]byte("x")); err != nil {
+				t.Errorf("Write(): %v", err)
+			}
+			sendAllowed(dst)
+		})
+	}
+}
+
+// TestInboundUDPEgressFilter checks that the sandbox cannot answer a client that
+// the egress filter rejects.
+func TestInboundUDPEgressFilter(t *testing.T) {
+	addr, peerAddr := twoHostTestAddrs(t)
+	filter, err := egressfilter.New(egressfilter.Options{LocalAddrs: []netip.Addr{peerAddr}})
+	if err != nil {
+		t.Fatalf("egressfilter.New(): %v", err)
+	}
+	it := newInboundTest(t, &Netgofer{egressFilter: filter, inboundAddrs: addr.String()})
+	port := freePort(t)
+	server, err := gonet.DialUDP(it.st, &tcpip.FullAddress{NIC: 1, Port: port}, nil, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("gonet.DialUDP(): %v", err)
+	}
+	defer server.Close()
+	it.send(t, listeners.Marshal([]listeners.Listener{{UDP: true, Port: port, IPv4: true}}))
+	waitForHostUDP(t, port)
+	peer := dialUDP(t, netip.AddrPortFrom(addr, port))
+	if _, err := peer.Write([]byte("x")); err != nil {
+		t.Fatalf("Write(): %v", err)
+	}
+	_ = server.SetReadDeadline(time.Now().Add(inboundTestTimeout))
+	_, from, err := server.ReadFrom(make([]byte, 1))
+	if err != nil {
+		t.Fatalf("ReadFrom(): %v", err)
+	}
+	if _, err := server.WriteTo([]byte("x"), from); err != nil {
+		t.Fatalf("WriteTo(): %v", err)
+	}
+	_ = peer.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	if _, err := peer.Read(make([]byte, 10)); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Errorf("Read() = %v, want no answer", err)
+	}
+}
+
+// TestInboundUDPFalseClientAddrs checks that datagrams from many addresses leave no
+// addresses on the NIC of netgofer. They would make each new connection slower.
+func TestInboundUDPFalseClientAddrs(t *testing.T) {
+	n := &Netgofer{}
+	it, _ := newInboundPeerTest(t, n)
+	var clients []netip.Addr
+	for _, a := range []netip.Addr{netip.MustParseAddr("100.64.0.1"), netip.MustParseAddr("2001:db8:2::1")} {
+		for range 100 {
+			clients = append(clients, a)
+			a = a.Next()
+		}
+	}
+	for range 5 {
+		port := freePort(t)
+		it.serveUDP(t, port)
+		for _, dst := range []netip.Addr{it.addr, it.addr6} {
+			udpEcho(t, netip.AddrPortFrom(dst, port))
+			s := n.inbound.udpServer(netip.AddrPortFrom(dst, port))
+			for _, a := range clients {
+				if a.Is4() != dst.Is4() {
+					continue
+				}
+				if err := s.sendToSandbox(netip.AddrPortFrom(a, 1234), []byte("x")); err != nil {
+					t.Fatalf("sendToSandbox(%v): %v", a, err)
+				}
+			}
+		}
+	}
+	// With spoofing, CheckLocalAddress returns the NIC for every address.
+	if err := n.inbound.st.SetSpoofing(defaultNICID, false); err != nil {
+		t.Fatalf("SetSpoofing(): %v", err)
+	}
+	for _, a := range clients {
+		// The answer of the sandbox also uses the address for a moment.
+		for deadline := time.Now().Add(inboundTestTimeout); n.inbound.st.CheckLocalAddress(0, networkProtocol(a), a) != 0; time.Sleep(time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("the NIC still has the address %v", a)
+			}
+		}
+	}
+}
+
+// TestInboundUDPInvalidChecksum checks that netgofer drops a datagram from the
+// sandbox if its checksum is wrong.
+func TestInboundUDPInvalidChecksum(t *testing.T) {
+	filter, err := egressfilter.New(egressfilter.Options{LocalAddrs: []netip.Addr{}})
+	if err != nil {
+		t.Fatalf("egressfilter.New(): %v", err)
+	}
+	addr, peerAddr := twoHostTestAddrs(t)
+	peer, err := net.ListenUDP("udp4", net.UDPAddrFromAddrPort(netip.AddrPortFrom(peerAddr, 0)))
+	if err != nil {
+		t.Fatalf("net.ListenUDP(): %v", err)
+	}
+	defer peer.Close()
+	id := stack.TransportEndpointID{
+		Local:  netip.AddrPortFrom(peerAddr, peer.LocalAddr().(*net.UDPAddr).AddrPort().Port()),
+		Remote: netip.AddrPortFrom(addr, freePort(t)),
+	}
+	sock, err := listenUDP(id.Remote)
+	if err != nil {
+		t.Fatalf("listenUDP(): %v", err)
+	}
+	defer sock.Close()
+	s := &udpServer{udpHostSocket: sock, p: &inboundProxy{egressFilter: filter, rejectLog: log.Log()}, local: id.Remote}
+	send := func(payload string, wrong uint16) {
+		b := make([]byte, header.UDPMinimumSize+len(payload))
+		copy(b[header.UDPMinimumSize:], payload)
+		hdr := header.UDP(b)
+		hdr.Encode(&header.UDPFields{SrcPort: id.Remote.Port(), DstPort: id.Local.Port(), Length: uint16(len(b))})
+		xsum := header.PseudoHeaderChecksum(header.UDPProtocolNumber, id.Remote.Addr(), id.Local.Addr(), uint16(len(b)))
+		hdr.SetChecksum(^hdr.CalculateChecksum(checksum.Checksum([]byte(payload), xsum)) ^ wrong)
+		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(b)})
+		defer pkt.DecRef()
+		pkt.NetworkProtocolNumber = ipv4.ProtocolNumber
+		if _, ok := pkt.TransportHeader().Consume(header.UDPMinimumSize); !ok {
+			t.Fatal("Consume() failed")
+		}
+		s.handleFromSandbox(id, pkt)
+	}
+	send("wrong", 1)
+	send("right", 0)
+	buf := make([]byte, 10)
+	_ = peer.SetReadDeadline(time.Now().Add(inboundTestTimeout))
+	if n, _, err := peer.ReadFrom(buf); err != nil || string(buf[:n]) != "right" {
+		t.Errorf("ReadFrom() = %q, %v, want %q", buf[:n], err, "right")
+	}
+}
+
+// TestInboundUDPReceiveError checks that an error for one datagram does not stop
+// the server.
+func TestInboundUDPReceiveError(t *testing.T) {
+	// recvfrom(2) fails for a pipe.
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe(): %v", err)
+	}
+	defer w.Close()
+	rc, err := r.SyscallConn()
+	if err != nil {
+		t.Fatalf("SyscallConn(): %v", err)
+	}
+	sock := &udpHostSocket{&hostSocket{f: r, rc: rc}}
+	s := &udpServer{udpHostSocket: sock, p: &inboundProxy{rejectLog: log.Log()}}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.serve()
+	}()
+	select {
+	case <-done:
+		t.Error("the server stopped after an error")
+	case <-time.After(100 * time.Millisecond):
+	}
+	_ = s.Close()
+	select {
+	case <-done:
+	case <-time.After(inboundTestTimeout):
+		t.Error("the server did not stop after Close()")
+	}
+}
+
+// TestInboundUDPSocketFails checks that netgofer opens a new host socket after it
+// cannot use one anymore.
+func TestInboundUDPSocketFails(t *testing.T) {
+	n := &Netgofer{}
+	it, _ := newInboundPeerTest(t, n)
+	port := freePort(t)
+	it.serveUDP(t, port)
+	dst := netip.AddrPortFrom(it.addr, port)
+	udpEcho(t, dst)
+	failed := n.inbound.udpServer(dst)
+	// The poller also returns an error to the read if it only gets EPOLLERR.
+	if err := failed.f.SetReadDeadline(time.Unix(1, 0)); err != nil {
+		t.Fatalf("SetReadDeadline(): %v", err)
+	}
+	for deadline := time.Now().Add(inboundTestTimeout); !failed.isClosed(); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("netgofer did not close the host socket that failed")
+		}
+	}
+	udpEcho(t, dst)
+}
+
+// TestInboundUDPAfterError checks that the error for one datagram does not cause
+// the loss of the next one.
+func TestInboundUDPAfterError(t *testing.T) {
+	it, _ := newInboundPeerTest(t, &Netgofer{})
+	port := freePort(t)
+	server := it.serveUDP(t, port)
+	dst := netip.AddrPortFrom(it.addr, port)
+	udpEcho(t, dst)
+	c := dialUDP(t, dst)
+	buf := make([]byte, 100)
+	for i := range 100 {
+		// The sandbox answers with an ICMP error while no socket has the port.
+		_ = server.Close()
+		_, _ = c.Write([]byte("lost"))
+		time.Sleep(time.Duration(i%10) * 100 * time.Microsecond)
+		var err error
+		server, err = gonet.DialUDP(it.st, &tcpip.FullAddress{NIC: 1, Port: port}, nil, ipv6.ProtocolNumber)
+		if err != nil {
+			t.Fatalf("gonet.DialUDP(): %v", err)
+		}
+		_, _ = c.Write([]byte("x"))
+		_ = server.SetReadDeadline(time.Now().Add(time.Second))
+		for {
+			n, _, err := server.ReadFrom(buf)
+			if err != nil {
+				t.Fatalf("round %d: ReadFrom(): %v", i, err)
+			}
+			if string(buf[:n]) == "x" {
+				break
+			}
+		}
+	}
+	_ = server.Close()
+}
+
 func newLoopbackStack(t *testing.T) *stack.Stack {
 	t.Helper()
 	return newLinkStack(t, loopback.New())
@@ -1770,7 +2546,8 @@ func newLinkStack(t *testing.T, link stack.LinkEndpoint) *stack.Stack {
 // cannot be removed.
 func TestInboundWithSeccomp(t *testing.T) {
 	if os.Getenv("NETGOFER_INBOUND_CHILD") == "1" {
-		n := &Netgofer{udsFD: 3, listenersFD: 4, mtu: DefaultMTU, inboundKeepAlive: proxyTestKeepAlive / 10, inboundAddrs: allTestAddrs(t)}
+		n := &Netgofer{udsFD: 3, listenersFD: 4, mtu: DefaultMTU, inboundKeepAlive: proxyTestKeepAlive / 10}
+		setPodAddrs(t, n)
 		os.Exit(int(n.runProxyMode(&config.Config{RXChecksumOffload: true})))
 	}
 	var parent, child [2]int
@@ -1805,14 +2582,16 @@ func TestInboundWithSeccomp(t *testing.T) {
 	}()
 
 	it := setupInboundTest(t, st, parent[1])
-	tcpPort, closedPort := freePort(t), freePort(t)
+	tcpPort, closedPort, udpPort := freePort(t), freePort(t), freePort(t)
 	it.serve(t, tcpPort, func(c net.Conn) {
 		_, _ = io.Copy(c, c)
 		_ = c.Close()
 	})
+	it.serveUDP(t, udpPort)
 	it.send(t, listeners.Marshal([]listeners.Listener{
 		{Port: tcpPort, IPv4: true, IPv6: true},
 		{Port: closedPort, IPv4: true, IPv6: true},
+		{UDP: true, Port: udpPort, IPv4: true, IPv6: true},
 	}))
 	check := func(addr netip.Addr) {
 		t.Helper()
@@ -1823,6 +2602,7 @@ func TestInboundWithSeccomp(t *testing.T) {
 			t.Errorf("%v: ReadAll() = %q, %v, want %q", addr, got, err, "x")
 		}
 		wantReset(t, dial(t, addr, closedPort))
+		udpEcho(t, netip.AddrPortFrom(addr, udpPort))
 
 		// Let clientMonitor run while the connection is open and after a reset.
 		c = dial(t, addr, tcpPort)
@@ -1838,12 +2618,13 @@ func TestInboundWithSeccomp(t *testing.T) {
 	}
 	check(it.addr)
 	check(it.addr6)
-	dialFromLinkLocal(t, netip.AddrPortFrom(it.addr6, tcpPort))
+	sendFromLinkLocal(t, netip.AddrPortFrom(it.addr6, tcpPort), netip.AddrPortFrom(it.addr6, udpPort))
 	check(it.addr6)
 }
 
-// dialFromLinkLocal connects from an IPv6 link-local address.
-func dialFromLinkLocal(t *testing.T, dst netip.AddrPort) {
+// sendFromLinkLocal connects and sends a datagram from an IPv6 link-local
+// address.
+func sendFromLinkLocal(t *testing.T, tcpDst, udpDst netip.AddrPort) {
 	t.Helper()
 	ifs, err := net.Interfaces()
 	if err != nil {
@@ -1862,7 +2643,7 @@ func dialFromLinkLocal(t *testing.T, dst netip.AddrPort) {
 			ip := net.IP(p.Addr().AsSlice())
 			d := net.Dialer{Timeout: time.Second, LocalAddr: &net.TCPAddr{IP: ip, Zone: i.Name}}
 			// The reset can arrive before Dial returns.
-			c, err := d.Dial("tcp6", dst.String())
+			c, err := d.Dial("tcp6", tcpDst.String())
 			if err == nil {
 				_ = c.SetReadDeadline(time.Now().Add(inboundTestTimeout))
 				wantReset(t, c)
@@ -1870,11 +2651,336 @@ func dialFromLinkLocal(t *testing.T, dst netip.AddrPort) {
 			} else if !errors.Is(err, syscall.ECONNRESET) {
 				t.Fatalf("tcp6: Dial(): %v", err)
 			}
-			t.Logf("Connected from %v on %s", p.Addr(), i.Name)
+			d.LocalAddr = &net.UDPAddr{IP: ip, Zone: i.Name}
+			c, err = d.Dial("udp6", udpDst.String())
+			if err != nil {
+				t.Fatalf("udp6: Dial(): %v", err)
+			}
+			_, _ = c.Write([]byte("x"))
+			_ = c.Close()
+			t.Logf("Sent from %v on %s", p.Addr(), i.Name)
 			return
 		}
 	}
 	t.Fatal("the host has no IPv6 link-local address")
+}
+
+// TestInboundUDPOneClientPort checks that a client can use one socket for
+// several ports.
+func TestInboundUDPOneClientPort(t *testing.T) {
+	it, peerAddr := newInboundPeerTest(t, &Netgofer{})
+	ports := []uint16{freePort(t), freePort(t)}
+	var ls []listeners.Listener
+	for _, port := range ports {
+		it.serveUDP(t, port)
+		ls = append(ls, listeners.Listener{UDP: true, Port: port, IPv4: true})
+	}
+	it.send(t, listeners.Marshal(ls))
+	for _, port := range ports {
+		udpEcho(t, netip.AddrPortFrom(it.addr, port))
+	}
+	c, err := net.ListenUDP("udp4", net.UDPAddrFromAddrPort(netip.AddrPortFrom(peerAddr, 0)))
+	if err != nil {
+		t.Fatalf("net.ListenUDP(): %v", err)
+	}
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(inboundTestTimeout))
+	for _, port := range ports {
+		dst := netip.AddrPortFrom(it.addr, port)
+		if _, err := c.WriteToUDPAddrPort([]byte("x"), dst); err != nil {
+			t.Fatalf("WriteTo(): %v", err)
+		}
+		if _, from, err := c.ReadFromUDPAddrPort(make([]byte, 1)); err != nil || from != dst {
+			t.Fatalf("ReadFrom() from %v, %v, want %v", from, err, dst)
+		}
+	}
+}
+
+// TestInboundUDPAnswerThenClose checks that the answer of a server that closes its
+// socket immediately comes from the port of the server. netgofer can hear about the
+// close before it gets the answer.
+func TestInboundUDPAnswerThenClose(t *testing.T) {
+	it, peerAddr := newInboundPeerTest(t, &Netgofer{})
+	port := freePort(t)
+	sandbox, err := gonet.DialUDP(it.st, &tcpip.FullAddress{NIC: 1, Port: port}, nil, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("gonet.DialUDP(): %v", err)
+	}
+	defer sandbox.Close()
+	open := listeners.Marshal([]listeners.Listener{{UDP: true, Port: port, IPv4: true}})
+	it.send(t, open)
+	waitForHostUDP(t, port)
+	dst := netip.AddrPortFrom(it.addr, port)
+	// The peer only gets answers from dst.
+	peer, err := net.DialUDP("udp4", net.UDPAddrFromAddrPort(netip.AddrPortFrom(peerAddr, 0)), net.UDPAddrFromAddrPort(dst))
+	if err != nil {
+		t.Fatalf("net.DialUDP(): %v", err)
+	}
+	defer peer.Close()
+	for i := range 3 {
+		if _, err := peer.Write([]byte("x")); err != nil {
+			t.Fatalf("Write(): %v", err)
+		}
+		_ = sandbox.SetReadDeadline(time.Now().Add(inboundTestTimeout))
+		_, from, err := sandbox.ReadFrom(make([]byte, 1))
+		if err != nil {
+			t.Fatalf("round %d: ReadFrom(): %v", i, err)
+		}
+		it.send(t, listeners.Marshal(nil))
+		time.Sleep(udpLinger / 10)
+		if _, err := sandbox.WriteTo([]byte("x"), from); err != nil {
+			t.Fatalf("WriteTo(): %v", err)
+		}
+		_ = peer.SetReadDeadline(time.Now().Add(time.Second))
+		if _, err := peer.Read(make([]byte, 1)); err != nil {
+			t.Errorf("round %d: Read(): %v, want the answer", i, err)
+		}
+		// The port must also stay open if it opens again during that time.
+		it.send(t, open)
+		time.Sleep(2 * udpLinger)
+	}
+}
+
+// fakeSocket is an inboundSocket that is always open.
+type fakeSocket struct{}
+
+func (fakeSocket) Close() error   { return nil }
+func (fakeSocket) isClosed() bool { return false }
+
+// TestInboundUDPLinger checks how long a host socket stays open after the sandbox
+// closed the port.
+func TestInboundUDPLinger(t *testing.T) {
+	p := &inboundProxy{
+		conns:     newConnLimiter(1),
+		listenLog: log.BasicRateLimitedLogger(time.Minute),
+		sockets:   make(map[hostAddr]inboundSocket),
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer p.update(ctx, nil)
+	defer cancel()
+	want := make(map[hostAddr]struct{})
+	for range 2 {
+		want[hostAddr{AddrPort: netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), freePort(t)), udp: true}] = struct{}{}
+	}
+	update := func(ctx context.Context, want map[hostAddr]struct{}, wantOpen int) time.Time {
+		t.Helper()
+		next := p.update(ctx, want)
+		if got := len(p.sockets); got != wantOpen {
+			t.Fatalf("%d host sockets, want %d", got, wantOpen)
+		}
+		return next
+	}
+	if next := update(ctx, want, 2); !next.IsZero() {
+		t.Errorf("update() = %v, want zero", next)
+	}
+	start := time.Now()
+	next := update(ctx, nil, 2)
+	if next.Before(start) || next.After(time.Now().Add(udpLinger)) {
+		t.Errorf("update() = %v, want at most %v after %v", next, udpLinger, start)
+	}
+	time.Sleep(time.Until(next))
+	if next := update(ctx, nil, 0); !next.IsZero() {
+		t.Errorf("update() = %v, want zero", next)
+	}
+
+	// The limit includes sockets that linger. A new port has to wait for them.
+	for a := range want {
+		delete(want, a)
+		break
+	}
+	update(ctx, want, 1)
+	other := make(map[hostAddr]struct{})
+	for port := range uint16(maxHostSockets - 1) {
+		a := hostAddr{AddrPort: netip.AddrPortFrom(netip.MustParseAddr("203.0.113.1"), port+1)}
+		p.sockets[a] = fakeSocket{}
+		other[a] = struct{}{}
+	}
+	newAddr := hostAddr{AddrPort: netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), freePort(t)), udp: true}
+	other[newAddr] = struct{}{}
+	next = update(ctx, other, maxHostSockets)
+	if p.sockets[newAddr] != nil {
+		t.Error("a new host socket replaced one that lingers")
+	}
+	if next.IsZero() || next.After(time.Now().Add(udpLinger)) {
+		t.Errorf("update() = %v, want at most %v from now", next, udpLinger)
+	}
+	time.Sleep(time.Until(next))
+	if next := update(ctx, other, maxHostSockets); !next.IsZero() || p.sockets[newAddr] == nil {
+		t.Errorf("update() = %v, host socket open: %t, want zero and an open one", next, p.sockets[newAddr] != nil)
+	}
+	time.Sleep(time.Until(update(ctx, nil, 1)))
+
+	// Nothing lingers when netgofer stops.
+	update(ctx, want, 1)
+	cancel()
+	update(ctx, nil, 0)
+	p.wg.Wait()
+}
+
+// TestInboundUDPAfterOutbound checks that a flow that the sandbox started
+// before netgofer listened on its port does not block the peer.
+func TestInboundUDPAfterOutbound(t *testing.T) {
+	it, peerAddr := newInboundPeerTest(t, &Netgofer{})
+	port := freePort(t)
+	sandbox, err := gonet.DialUDP(it.st, &tcpip.FullAddress{NIC: 1, Port: port}, nil, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("gonet.DialUDP(): %v", err)
+	}
+	defer sandbox.Close()
+	peerAddrPort := netip.AddrPortFrom(peerAddr, port)
+	peer, err := net.ListenUDP("udp4", net.UDPAddrFromAddrPort(peerAddrPort))
+	if err != nil {
+		t.Fatalf("net.ListenUDP(): %v", err)
+	}
+	defer peer.Close()
+	_ = peer.SetReadDeadline(time.Now().Add(inboundTestTimeout))
+	if _, err := sandbox.WriteTo([]byte("x"), net.UDPAddrFromAddrPort(peerAddrPort)); err != nil {
+		t.Fatalf("WriteTo(): %v", err)
+	}
+	_, flowAddr, err := peer.ReadFromUDPAddrPort(make([]byte, 1))
+	if err != nil {
+		t.Fatalf("ReadFrom(): %v", err)
+	}
+	it.send(t, listeners.Marshal([]listeners.Listener{{UDP: true, Port: port, IPv4: true}}))
+	for deadline := time.Now().Add(inboundTestTimeout); ; {
+		_, _ = peer.WriteToUDPAddrPort([]byte("y"), netip.AddrPortFrom(it.addr, port))
+		_ = sandbox.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+		if _, _, err := sandbox.ReadFrom(make([]byte, 1)); err == nil {
+			break
+		} else if time.Now().After(deadline) {
+			t.Fatalf("ReadFrom(): %v", err)
+		}
+	}
+	// The sandbox uses the host port of the earlier flow only without a server.
+	serverAddr := netip.AddrPortFrom(it.addr, port)
+	for _, open := range []bool{true, false, true} {
+		var ls []listeners.Listener
+		want := flowAddr
+		if open {
+			ls = append(ls, listeners.Listener{UDP: true, Port: port, IPv4: true})
+			want = serverAddr
+		}
+		it.send(t, listeners.Marshal(ls))
+		it.waitForUDPServer(t, serverAddr, open)
+		if _, err := sandbox.WriteTo([]byte("z"), net.UDPAddrFromAddrPort(peerAddrPort)); err != nil {
+			t.Fatalf("WriteTo(): %v", err)
+		}
+		if _, from, err := peer.ReadFromUDPAddrPort(make([]byte, 1)); err != nil || from != want {
+			t.Errorf("server=%t: ReadFrom() from %v, %v, want %v", open, from, err, want)
+		}
+	}
+}
+
+// TestInboundUDPManyCloses opens and closes a port with flows that started before.
+// The flows must still work, and nothing must be left at the end.
+func TestInboundUDPManyCloses(t *testing.T) {
+	const flows = 10
+	it, peerAddr := newInboundPeerTest(t, &Netgofer{udpIdleTimeout: 2 * time.Second})
+	port := freePort(t)
+	local := netip.AddrPortFrom(it.addr, port)
+	sandbox, err := gonet.DialUDP(it.st, &tcpip.FullAddress{NIC: 1, Port: port}, nil, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("gonet.DialUDP(): %v", err)
+	}
+	defer sandbox.Close()
+	countFDs := func() int {
+		fds, err := os.ReadDir("/proc/self/fd")
+		if err != nil {
+			t.Fatalf("os.ReadDir(): %v", err)
+		}
+		return len(fds)
+	}
+	goroutines, fds := runtime.NumGoroutine(), countFDs()
+
+	var flowAddrs []netip.AddrPort
+	var peers []*net.UDPConn
+	for range flows {
+		p, err := net.ListenUDP("udp4", net.UDPAddrFromAddrPort(netip.AddrPortFrom(peerAddr, 0)))
+		if err != nil {
+			t.Fatalf("net.ListenUDP(): %v", err)
+		}
+		defer p.Close()
+		if _, err := sandbox.WriteTo([]byte("x"), p.LocalAddr()); err != nil {
+			t.Fatalf("WriteTo(): %v", err)
+		}
+		_ = p.SetReadDeadline(time.Now().Add(inboundTestTimeout))
+		_, from, err := p.ReadFromUDPAddrPort(make([]byte, 1))
+		if err != nil {
+			t.Fatalf("ReadFrom(): %v", err)
+		}
+		peers, flowAddrs = append(peers, p), append(flowAddrs, from)
+	}
+	for range 5 {
+		// Most of these reach netgofer while the host socket still lingers.
+		for range 50 {
+			it.send(t, listeners.Marshal([]listeners.Listener{{UDP: true, Port: port, IPv4: true}}))
+			it.send(t, listeners.Marshal(nil))
+		}
+		it.waitForUDPServer(t, local, false)
+	}
+	for i, p := range peers {
+		if _, err := p.WriteToUDPAddrPort([]byte("y"), flowAddrs[i]); err != nil {
+			t.Fatalf("WriteTo(): %v", err)
+		}
+		_ = sandbox.SetReadDeadline(time.Now().Add(inboundTestTimeout))
+		if _, from, err := sandbox.ReadFrom(make([]byte, 1)); err != nil || from.String() != p.LocalAddr().String() {
+			t.Fatalf("ReadFrom() from %v, %v, want the answer from %v", from, err, p.LocalAddr())
+		}
+		_ = p.Close()
+	}
+	for _, tc := range []struct {
+		name  string
+		want  int
+		count func() int
+	}{
+		{name: "outbound flows", want: 0, count: func() int { return len(it.n.activeConns) }},
+		{name: "goroutines", want: goroutines, count: runtime.NumGoroutine},
+		{name: "FDs", want: fds, count: countFDs},
+	} {
+		for deadline := time.Now().Add(inboundTestTimeout); tc.count() > tc.want; time.Sleep(10 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("%d %s, want at most %d", tc.count(), tc.name, tc.want)
+			}
+		}
+	}
+}
+
+// TestInboundUDPEarlyAnswer checks that the sandbox gets the answer to a datagram
+// that it sent before netgofer listened on its port, also if the answer is slow.
+func TestInboundUDPEarlyAnswer(t *testing.T) {
+	t.Parallel()
+	it, peerAddr := newInboundPeerTest(t, &Netgofer{})
+	port := freePort(t)
+	sandbox, err := gonet.DialUDP(it.st, &tcpip.FullAddress{NIC: 1, Port: port}, nil, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("gonet.DialUDP(): %v", err)
+	}
+	defer sandbox.Close()
+	peer, err := net.ListenUDP("udp4", net.UDPAddrFromAddrPort(netip.AddrPortFrom(peerAddr, 0)))
+	if err != nil {
+		t.Fatalf("net.ListenUDP(): %v", err)
+	}
+	defer peer.Close()
+	deadline := time.Now().Add(inboundTestTimeout)
+	_ = peer.SetReadDeadline(deadline)
+	_ = sandbox.SetReadDeadline(deadline)
+
+	if _, err := sandbox.WriteTo([]byte("x"), peer.LocalAddr()); err != nil {
+		t.Fatalf("WriteTo(): %v", err)
+	}
+	_, from, err := peer.ReadFromUDPAddrPort(make([]byte, 1))
+	if err != nil {
+		t.Fatalf("ReadFrom(): %v", err)
+	}
+	it.send(t, listeners.Marshal([]listeners.Listener{{UDP: true, Port: port, IPv4: true}}))
+	waitForHostUDP(t, port)
+	time.Sleep(1500 * time.Millisecond)
+	if _, err := peer.WriteToUDPAddrPort([]byte("y"), from); err != nil {
+		t.Fatalf("WriteTo(): %v", err)
+	}
+	if _, _, err := sandbox.ReadFrom(make([]byte, 1)); err != nil {
+		t.Errorf("ReadFrom(): %v, want the answer", err)
+	}
 }
 
 // TestInboundOneClientPort checks that a client can use one port for
@@ -1949,13 +3055,21 @@ func TestInboundHostAddrs(t *testing.T) {
 			{AddrPort: netip.AddrPortFrom(v4, 1)},
 			{AddrPort: netip.AddrPortFrom(v6, 1)},
 		}},
-		{"UDP", listeners.Listener{UDP: true, Port: 1, IPv4: true, IPv6: true}, nil},
+		{"UDP on all addresses", listeners.Listener{UDP: true, Port: 1, IPv4: true, IPv6: true}, []hostAddr{
+			{AddrPort: netip.AddrPortFrom(v4, 1), udp: true},
+			{AddrPort: netip.AddrPortFrom(v6, 1), udp: true},
+		}},
+		{"UDP on IPv6", listeners.Listener{UDP: true, Port: 1, IPv6: true}, []hostAddr{
+			{AddrPort: netip.AddrPortFrom(v6, 1), udp: true},
+		}},
 		{"one address", listeners.Listener{Port: 1, IPv4: true, Addr: v4}, []hostAddr{
 			{AddrPort: netip.AddrPortFrom(v4, 1)},
 		}},
 		{"IPv4 loopback", listeners.Listener{Port: 1, IPv4: true, Addr: netip.MustParseAddr("127.0.0.2")}, nil},
 		{"IPv6 loopback", listeners.Listener{Port: 1, IPv6: true, Addr: netip.IPv6Loopback()}, nil},
 		{"address of another host", listeners.Listener{Port: 1, IPv4: true, Addr: netip.MustParseAddr("10.0.0.2")}, nil},
+		{"broadcast", listeners.Listener{UDP: true, Port: 1, IPv4: true, Addr: netip.MustParseAddr("255.255.255.255")}, nil},
+		{"multicast", listeners.Listener{UDP: true, Port: 1, IPv4: true, Addr: netip.MustParseAddr("224.0.0.1")}, nil},
 	} {
 		got := p.hostAddrs([]listeners.Listener{tc.l})
 		if len(got) != len(tc.want) {

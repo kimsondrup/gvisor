@@ -98,7 +98,7 @@ var inboundCaps = &specs.LinuxCapabilities{
 //
 // Limitations:
 //   - Only TCP and UDP traffic is supported. Inbound traffic is only supported
-//     for TCP, and if --listeners-fd is set. See inbound.go.
+//     if --listeners-fd is set. See inbound.go.
 //   - Link-local destinations (169.254.0.0/16 and fe80::/10, including GCE
 //     metadata DNS 169.254.169.254 and NodeLocal DNSCache 169.254.20.10) are
 //     blocked by the egress filter.
@@ -355,7 +355,7 @@ func (n *Netgofer) runProxyMode(conf *config.Config) subcommands.ExitStatus {
 			log.Warningf("Failed to parse --inbound-addrs: %v", err)
 			return subcommands.ExitFailure
 		}
-		if n.inbound, err = newInboundProxy(st, n.listenersFD, addrs, maxActive); err != nil {
+		if n.inbound, err = newInboundProxy(st, n.listenersFD, addrs, n.egressFilter, maxActive); err != nil {
 			log.Warningf("Failed to initialize inbound proxy: %v", err)
 			return subcommands.ExitFailure
 		}
@@ -387,7 +387,14 @@ func (n *Netgofer) runProxyMode(conf *config.Config) subcommands.ExitStatus {
 	udpForwarder := udp.NewForwarder(st, func(r *udp.ForwarderRequest) bool {
 		return n.handleOutboundUDPRequest(ctx, &wg, &wgMu, &stopping, udpRejectLog, r)
 	})
-	st.SetTransportProtocolHandler(udp.ProtocolNumber, udpForwarder.HandlePacket)
+	st.SetTransportProtocolHandler(udp.ProtocolNumber, func(id stack.TransportEndpointID, pkt *stack.PacketBuffer) bool {
+		if n.inbound != nil {
+			if s := n.inbound.udpServer(id.Remote); s != nil {
+				return s.handleFromSandbox(id, pkt)
+			}
+		}
+		return udpForwarder.HandlePacket(id, pkt)
+	})
 
 	var (
 		closeErrMu sync.Mutex
@@ -605,11 +612,12 @@ func (n *Netgofer) handleOutboundUDPRequest(ctx context.Context, wg *sync.WaitGr
 	wgMu.Unlock()
 
 	c := gonet.NewUDPConn(&wq, ep)
+	sandboxAddr := r.ID().Remote
 	go func() {
 		defer wg.Done()
 		defer func() { <-n.activeConns }()
 		defer c.Close()
-		n.proxyOutboundUDP(ctx, c, originalDst)
+		n.proxyOutboundUDP(ctx, c, sandboxAddr, originalDst)
 	}()
 	return true
 }
@@ -643,7 +651,7 @@ func newOutboundUDPDialer() net.Dialer {
 	}
 }
 
-func (n *Netgofer) proxyOutboundUDP(ctx context.Context, c *gonet.UDPConn, originalDst netip.AddrPort) {
+func (n *Netgofer) proxyOutboundUDP(ctx context.Context, c *gonet.UDPConn, sandboxAddr, originalDst netip.AddrPort) {
 	dial := n.dialContext
 	if dial == nil {
 		dialer := newOutboundUDPDialer()
@@ -653,6 +661,9 @@ func (n *Netgofer) proxyOutboundUDP(ctx context.Context, c *gonet.UDPConn, origi
 	if err != nil {
 		log.Warningf("Failed to dial UDP target %q: %v", originalDst, err)
 		return
+	}
+	if n.inbound != nil {
+		hostConn = &outboundUDPConn{Conn: hostConn, p: n.inbound, local: sandboxAddr, dst: originalDst}
 	}
 	defer hostConn.Close()
 

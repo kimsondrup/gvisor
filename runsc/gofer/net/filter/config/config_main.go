@@ -274,7 +274,7 @@ func inboundFilters() seccomp.SyscallRules {
 			seccomp.EqualTo(0),
 		},
 		unix.SYS_GETSOCKOPT: seccomp.Or{
-			// Used by unix.Accept4.
+			// Used by unix.Accept4 and unix.Recvfrom.
 			seccomp.PerArg{
 				seccomp.AnyValue{},
 				seccomp.EqualTo(unix.SOL_SOCKET),
@@ -296,6 +296,31 @@ func inboundFilters() seccomp.SyscallRules {
 		unix.SYS_LISTEN: seccomp.PerArg{
 			seccomp.AnyValue{},
 			seccomp.EqualTo(4096),
+		},
+		// The length is maxUDPDatagramSize of package net.
+		unix.SYS_RECVFROM: seccomp.PerArg{
+			seccomp.AnyValue{},
+			seccomp.AnyValue{},
+			seccomp.EqualTo(65535),
+			seccomp.EqualTo(0),
+		},
+		unix.SYS_SENDTO: seccomp.Or{
+			seccomp.PerArg{
+				seccomp.AnyValue{},
+				seccomp.AnyValue{},
+				seccomp.AnyValue{},
+				seccomp.EqualTo(0),
+				seccomp.AnyValue{},
+				seccomp.EqualTo(unix.SizeofSockaddrInet4),
+			},
+			seccomp.PerArg{
+				seccomp.AnyValue{},
+				seccomp.AnyValue{},
+				seccomp.AnyValue{},
+				seccomp.EqualTo(0),
+				seccomp.AnyValue{},
+				seccomp.EqualTo(unix.SizeofSockaddrInet6),
+			},
 		},
 		unix.SYS_SETSOCKOPT: seccomp.Or{
 			seccomp.PerArg{

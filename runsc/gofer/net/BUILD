@@ -10,6 +10,7 @@ go_library(
     srcs = [
         "hostsocket.go",
         "inbound.go",
+        "inbound_udp.go",
         "netgofer.go",
         "passt.go",
     ],
@@ -18,9 +19,11 @@ go_library(
         "//runsc:__subpackages__",
     ],
     deps = [
+        "//pkg/buffer",
         "//pkg/log",
         "//pkg/tcpip",
         "//pkg/tcpip/adapters/gonet",
+        "//pkg/tcpip/checksum",
         "//pkg/tcpip/header",
         "//pkg/tcpip/link/fdbased",
         "//pkg/tcpip/network/ipv4",
@@ -57,10 +60,12 @@ go_test(
     tags = ["nogotsan"],
     deps = [
         "//pkg/bpf",
+        "//pkg/buffer",
         "//pkg/log",
         "//pkg/seccomp",
         "//pkg/tcpip",
         "//pkg/tcpip/adapters/gonet",
+        "//pkg/tcpip/checksum",
         "//pkg/tcpip/header",
         "//pkg/tcpip/link/fdbased",
         "//pkg/tcpip/link/loopback",

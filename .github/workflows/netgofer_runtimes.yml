@@ -1,0 +1,63 @@
+# Runs the language runtime tests with and without netgofer. Only for this fork.
+name: Runtime tests with netgofer
+
+"on":
+  push:
+    branches:
+      - ci-netgofer
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  runtimes:
+    name: ${{ matrix.test.name }} ${{ matrix.test.part }}/${{ matrix.test.parts }} (${{ matrix.net.name }})
+    if: github.repository != 'gvisor/gvisor'
+    strategy:
+      fail-fast: false
+      max-parallel: 18
+      matrix:
+        net:
+          - {name: netgofer, args: "--netgofer=proxy --netgofer-inbound=listeners"}
+          - {name: netstack, args: ""}
+        test:
+          - {name: php8.5.11, part: 1, parts: 1}
+          - {name: python3.12.3, part: 1, parts: 1}
+          - {name: go1.22, part: 1, parts: 2}
+          - {name: go1.22, part: 2, parts: 2}
+          - {name: nodejs22.2.0, part: 1, parts: 2}
+          - {name: nodejs22.2.0, part: 2, parts: 2}
+          - {name: java21, part: 1, parts: 8}
+          - {name: java21, part: 2, parts: 8}
+          - {name: java21, part: 3, parts: 8}
+          - {name: java21, part: 4, parts: 8}
+          - {name: java21, part: 5, parts: 8}
+          - {name: java21, part: 6, parts: 8}
+          - {name: java21, part: 7, parts: 8}
+          - {name: java21, part: 8, parts: 8}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+
+    - name: Free disk space
+      run: |
+        sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+        df -h /
+
+    - name: Run the tests
+      env:
+        ARGS: --directfs ${{ matrix.net.args }}
+      run: |
+        make ${{ matrix.test.name }}-runtime-tests RUNTIME_ARGS="$ARGS" \
+          PARTITION=${{ matrix.test.part }} TOTAL_PARTITIONS=${{ matrix.test.parts }}
+
+    - name: Show the disk space
+      if: always()
+      run: df -h /

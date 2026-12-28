@@ -1279,12 +1279,18 @@ func dropRule(op string, addr netip.AddrPort) error {
 	if addr.Addr().Is6() {
 		name = "ip6tables"
 	}
+	// The sandbox cannot write to the default lock file, and cannot lock /dev/null.
+	lock, err := os.CreateTemp("", "netparity-lock")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(lock.Name())
+	defer lock.Close()
 	var errs []error
 	// The default can be the version for nftables, which does not work in gVisor.
 	for _, name := range []string{name, name + "-legacy"} {
 		cmd := exec.Command(name, op, "INPUT", "-p", "tcp", "-d", addr.Addr().String(), "--dport", fmt.Sprint(addr.Port()), "-j", "DROP")
-		// The sandbox cannot write to the default lock file.
-		cmd.Env = append(os.Environ(), "XTABLES_LOCKFILE=/dev/null")
+		cmd.Env = append(os.Environ(), "XTABLES_LOCKFILE="+lock.Name())
 		out, err := cmd.CombinedOutput()
 		if err == nil {
 			return nil

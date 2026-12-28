@@ -1,0 +1,132 @@
+# Runs gVisor's test suites and the network parity tests. Only for this fork.
+name: All tests
+
+"on":
+  push:
+    branches:
+      - ci-istio-3
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  NETGOFER: --netgofer=proxy --netgofer-inbound=listeners
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    if: github.repository != 'gvisor/gvisor'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: "netparity (AMD64)", arm: false, run: 'make netparity-tests'}
+          - {name: "netparity (ARM64)", arm: true, run: 'make netparity-tests'}
+          - {name: "unit tests (AMD64)", arm: false, run: 'make unit-tests'}
+          - {name: "unit tests (ARM64)", arm: true, run: 'make unit-tests'}
+          - {name: "lint", arm: false, run: 'make lint'}
+          - {name: "nogo", arm: false, run: 'make nogo-tests'}
+          - {name: "container tests", arm: false, run: 'make container-tests'}
+          - {name: "docker 1/4 (netstack)", arm: false, run: 'make docker-tests PARTITION=1 TOTAL_PARTITIONS=4'}
+          - {name: "docker 2/4 (netstack)", arm: false, run: 'make docker-tests PARTITION=2 TOTAL_PARTITIONS=4'}
+          - {name: "docker 3/4 (netstack)", arm: false, run: 'make docker-tests PARTITION=3 TOTAL_PARTITIONS=4'}
+          - {name: "docker 4/4 (netstack)", arm: false, run: 'make docker-tests PARTITION=4 TOTAL_PARTITIONS=4'}
+          - {name: "docker 1/3 (netgofer)", arm: false, run: 'make systrap-tests RUNTIME_ARGS="$NETGOFER" PARTITION=1 TOTAL_PARTITIONS=3'}
+          - {name: "docker 2/3 (netgofer)", arm: false, run: 'make systrap-tests RUNTIME_ARGS="$NETGOFER" PARTITION=2 TOTAL_PARTITIONS=3'}
+          - {name: "docker 3/3 (netgofer)", arm: false, run: 'make systrap-tests RUNTIME_ARGS="$NETGOFER" PARTITION=3 TOTAL_PARTITIONS=3'}
+          - {name: "containerd 2.0.14 (netstack)", arm: false, run: 'make containerd-test-2.0.14'}
+          - {name: "containerd 2.0.14 (netgofer)", arm: false, run: 'make containerd-test-2.0.14 RUNTIME_ARGS="$NETGOFER"'}
+          - {name: "iptables (netstack)", arm: false, run: 'make iptables-tests'}
+          - {name: "iptables (netgofer)", arm: false, run: 'make iptables-tests RUNTIME_ARGS="$NETGOFER"'}
+          - {name: "moby (netstack)", arm: false, run: 'make load-basic_alpine moby-tests'}
+          - {name: "moby (netgofer)", arm: false, run: 'make load-basic_alpine moby-tests RUNTIME_ARGS="$NETGOFER"'}
+          - {name: "containerd 2.4.2", arm: false, run: 'make containerd-test-2.4.2'}
+          - {name: "port forward (netstack, hostinet)", arm: false, run: 'make portforward-tests'}
+          - {name: "port forward (netgofer)", arm: false, run: 'make load-basic_redis load-basic_nginx dev RUNTIME=runsc RUNTIME_ARGS="$NETGOFER" && make sudo TARGETS=//test/root:portforward_test ARGS="--runtime=runsc -test.v"'}
+          - {name: "overlay 1/2", arm: false, run: 'make overlay-tests PARTITION=1 TOTAL_PARTITIONS=2'}
+          - {name: "overlay 2/2", arm: false, run: 'make overlay-tests PARTITION=2 TOTAL_PARTITIONS=2'}
+          - {name: "hostnet 1/2", arm: false, run: 'make hostnet-tests PARTITION=1 TOTAL_PARTITIONS=2'}
+          - {name: "hostnet 2/2", arm: false, run: 'make hostnet-tests PARTITION=2 TOTAL_PARTITIONS=2'}
+          - {name: "swgso 1/2", arm: false, run: 'make swgso-tests PARTITION=1 TOTAL_PARTITIONS=2'}
+          - {name: "swgso 2/2", arm: false, run: 'make swgso-tests PARTITION=2 TOTAL_PARTITIONS=2'}
+          - {name: "kvm 1/2", arm: false, run: 'make kvm-tests PARTITION=1 TOTAL_PARTITIONS=2'}
+          - {name: "kvm 2/2", arm: false, run: 'make kvm-tests PARTITION=2 TOTAL_PARTITIONS=2'}
+          - {name: "systrap 1/2", arm: false, run: 'make systrap-tests PARTITION=1 TOTAL_PARTITIONS=2'}
+          - {name: "systrap 2/2", arm: false, run: 'make systrap-tests PARTITION=2 TOTAL_PARTITIONS=2'}
+          - {name: "sandbox-posture", arm: false, run: 'make sandbox-posture-tests'}
+          - {name: "root", arm: false, run: 'make root-tests'}
+          - {name: "do", arm: false, run: 'make do-tests'}
+          - {name: "bwrap", arm: false, run: 'make bwrap-tests'}
+          - {name: "packetdrill", arm: false, run: 'make packetdrill-tests'}
+          - {name: "packetimpact", arm: false, run: 'make packetimpact-tests'}
+          - {name: "nftables", arm: false, run: 'make nftables-tests'}
+          - {name: "nftables-syscall-runc", arm: false, run: 'make nftables-syscall-runc-tests'}
+          - {name: "fsstress", arm: false, run: 'make fsstress-test'}
+          - {name: "kubernetes smoke", arm: false, run: 'make kubernetes-smoke-test'}
+          - {name: "syscalls 1/10", arm: false, run: 'make OPTIONS=--config=syscalls-amd64 syscall-tests PARTITION=1 TOTAL_PARTITIONS=10'}
+          - {name: "syscalls 2/10", arm: false, run: 'make OPTIONS=--config=syscalls-amd64 syscall-tests PARTITION=2 TOTAL_PARTITIONS=10'}
+          - {name: "syscalls 3/10", arm: false, run: 'make OPTIONS=--config=syscalls-amd64 syscall-tests PARTITION=3 TOTAL_PARTITIONS=10'}
+          - {name: "syscalls 4/10", arm: false, run: 'make OPTIONS=--config=syscalls-amd64 syscall-tests PARTITION=4 TOTAL_PARTITIONS=10'}
+          - {name: "syscalls 5/10", arm: false, run: 'make OPTIONS=--config=syscalls-amd64 syscall-tests PARTITION=5 TOTAL_PARTITIONS=10'}
+          - {name: "syscalls 6/10", arm: false, run: 'make OPTIONS=--config=syscalls-amd64 syscall-tests PARTITION=6 TOTAL_PARTITIONS=10'}
+          - {name: "syscalls 7/10", arm: false, run: 'make OPTIONS=--config=syscalls-amd64 syscall-tests PARTITION=7 TOTAL_PARTITIONS=10'}
+          - {name: "syscalls 8/10", arm: false, run: 'make OPTIONS=--config=syscalls-amd64 syscall-tests PARTITION=8 TOTAL_PARTITIONS=10'}
+          - {name: "syscalls 9/10", arm: false, run: 'make OPTIONS=--config=syscalls-amd64 syscall-tests PARTITION=9 TOTAL_PARTITIONS=10'}
+          - {name: "syscalls 10/10", arm: false, run: 'make OPTIONS=--config=syscalls-amd64 syscall-tests PARTITION=10 TOTAL_PARTITIONS=10'}
+          - {name: "php8.5.11 1/1 (netgofer)", arm: false, run: 'make php8.5.11-runtime-tests RUNTIME_ARGS="--directfs $NETGOFER" PARTITION=1 TOTAL_PARTITIONS=1'}
+          - {name: "python3.12.3 1/1 (netgofer)", arm: false, run: 'make python3.12.3-runtime-tests RUNTIME_ARGS="--directfs $NETGOFER" PARTITION=1 TOTAL_PARTITIONS=1'}
+          - {name: "go1.22 1/2 (netgofer)", arm: false, run: 'make go1.22-runtime-tests RUNTIME_ARGS="--directfs $NETGOFER" PARTITION=1 TOTAL_PARTITIONS=2'}
+          - {name: "go1.22 2/2 (netgofer)", arm: false, run: 'make go1.22-runtime-tests RUNTIME_ARGS="--directfs $NETGOFER" PARTITION=2 TOTAL_PARTITIONS=2'}
+          - {name: "nodejs22.2.0 1/2 (netgofer)", arm: false, run: 'make nodejs22.2.0-runtime-tests RUNTIME_ARGS="--directfs $NETGOFER" PARTITION=1 TOTAL_PARTITIONS=2'}
+          - {name: "nodejs22.2.0 2/2 (netgofer)", arm: false, run: 'make nodejs22.2.0-runtime-tests RUNTIME_ARGS="--directfs $NETGOFER" PARTITION=2 TOTAL_PARTITIONS=2'}
+          - {name: "java21 1/8 (netgofer)", arm: false, run: 'make java21-runtime-tests RUNTIME_ARGS="--directfs $NETGOFER" PARTITION=1 TOTAL_PARTITIONS=8'}
+          - {name: "java21 2/8 (netgofer)", arm: false, run: 'make java21-runtime-tests RUNTIME_ARGS="--directfs $NETGOFER" PARTITION=2 TOTAL_PARTITIONS=8'}
+          - {name: "java21 3/8 (netgofer)", arm: false, run: 'make java21-runtime-tests RUNTIME_ARGS="--directfs $NETGOFER" PARTITION=3 TOTAL_PARTITIONS=8'}
+          - {name: "java21 4/8 (netgofer)", arm: false, run: 'make java21-runtime-tests RUNTIME_ARGS="--directfs $NETGOFER" PARTITION=4 TOTAL_PARTITIONS=8'}
+          - {name: "java21 5/8 (netgofer)", arm: false, run: 'make java21-runtime-tests RUNTIME_ARGS="--directfs $NETGOFER" PARTITION=5 TOTAL_PARTITIONS=8'}
+          - {name: "java21 6/8 (netgofer)", arm: false, run: 'make java21-runtime-tests RUNTIME_ARGS="--directfs $NETGOFER" PARTITION=6 TOTAL_PARTITIONS=8'}
+          - {name: "java21 7/8 (netgofer)", arm: false, run: 'make java21-runtime-tests RUNTIME_ARGS="--directfs $NETGOFER" PARTITION=7 TOTAL_PARTITIONS=8'}
+          - {name: "java21 8/8 (netgofer)", arm: false, run: 'make java21-runtime-tests RUNTIME_ARGS="--directfs $NETGOFER" PARTITION=8 TOTAL_PARTITIONS=8'}
+    runs-on: ${{ matrix.arm && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 350
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+
+    - name: Prepare the machine
+      run: |
+        sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+        sudo chmod a+rw /dev/kvm || true
+        # Many tests create a user namespace.
+        sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+        # The build container only gets this file if it exists when the container starts.
+        sudo mkdir -p /etc/docker
+        [ -f /etc/docker/daemon.json ] || echo '{}' | sudo tee /etc/docker/daemon.json
+        uname -a; nproc; free -m; df -h /
+
+    - name: Run the tests
+      env:
+        RUN: ${{ matrix.run }}
+      run: eval "$RUN"
+
+    - name: Collect the logs
+      if: failure()
+      run: |
+        mkdir -p /tmp/logs
+        find -L bazel-testlogs -name test.log -size -20M 2>/dev/null | while read -r f; do
+          grep -qE '^ *(--- FAIL|FAIL|\[  FAILED)|panic:|TIMEOUT|Terminated' "$f" && cp --parents "$f" /tmp/logs/ || true
+        done
+        df -h /
+
+    - name: Upload the logs
+      if: failure()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: logs-${{ strategy.job-index }}
+        path: /tmp/logs
+        if-no-files-found: ignore

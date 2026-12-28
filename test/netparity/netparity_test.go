@@ -105,7 +105,6 @@ const (
 	refused     = "netgofer refuses a connection if the server resets it right after accept"
 	stillDials  = "netgofer still connects if the application gave up"
 	onlyPeer    = "netgofer only forwards datagrams of the address to which the application sent one"
-	usedUp      = "netgofer keeps closed UDP sockets for 30 seconds, and refuses everything when it has 4096 connections"
 	otherError  = "netgofer refuses a connection if its own connection fails for any reason"
 	hostAccepts = "by design: netgofer accepts a connection before a firewall rule in the sandbox can drop it"
 	lateReset   = "netgofer sees a reset only after a while if the application and the client send nothing"
@@ -148,7 +147,6 @@ var knownFailures = []knownFailure{
 	{env: "netgofer", role: "client", name: "udp/no listener", client: "timeout, timeout", reason: noICMPError},
 	{env: "netgofer", role: "client", name: "tcp/client gives up while connecting", server: "a connection that nobody wants", reason: stillDials},
 	{env: "netgofer", role: "client", name: "udp/answer from another port, not connected", client: "timeout", reason: onlyPeer},
-	{env: "netgofer", role: "client", name: "udp/many exchanges, then tcp", server: "accept: timeout", client: "UDP: connection refused, then TCP: connection refused", reason: usedUp},
 	{env: "netgofer", role: "client", name: "tcp/both directions at once", random: true, stalls: true, reason: stalls},
 	{env: "netgofer", role: "client", name: "tcp/slow reader", random: true, stalls: true, reason: stalls},
 }

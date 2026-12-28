@@ -1125,6 +1125,68 @@ func TestProxyUDPIdleTimeout(t *testing.T) {
 	echo(secondPayload)
 }
 
+// TestProxyUDPLateAnswers checks that answers to a closed socket do not affect a new
+// socket with the same port.
+func TestProxyUDPLateAnswers(t *testing.T) {
+	host, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.ListenPacket() failed: %v", err)
+	}
+	defer host.Close()
+	clientStack := startInProcessProxy(t, &Netgofer{dialContext: dialLoopback})
+	deadline := time.Now().Add(5 * time.Second)
+	host.SetDeadline(deadline)
+
+	client := tcpip.FullAddress{NIC: 1, Addr: testClientAddr4, Port: 12345}
+	server := tcpip.FullAddress{NIC: 1, Addr: testServerAddr4, Port: uint16(host.LocalAddr().(*net.UDPAddr).Port)}
+	buf := make([]byte, 100)
+	// ask sends a question from a new socket and returns the address from which it
+	// arrives at the host.
+	ask := func(question string) (*gonet.UDPConn, net.Addr) {
+		t.Helper()
+		conn, err := gonet.DialUDP(clientStack, &client, &server, ipv4.ProtocolNumber)
+		if err != nil {
+			t.Fatalf("gonet.DialUDP() failed: %v", err)
+		}
+		conn.SetDeadline(deadline)
+		if _, err := conn.Write([]byte(question)); err != nil {
+			t.Fatalf("Write(%q) failed: %v", question, err)
+		}
+		n, from, err := host.ReadFrom(buf)
+		if err != nil || string(buf[:n]) != question {
+			t.Fatalf("the host got %q, %v; want %q", buf[:n], err, question)
+		}
+		return conn, from
+	}
+
+	conn, from := ask("first")
+	conn.Close()
+	// The error for the first answer is pending when netgofer writes the second one.
+	icmpErrors := clientStack.Stats().ICMP.V4.PacketsSent.DstUnreachable
+	for i := uint64(1); i <= 2; i++ {
+		if _, err := host.WriteTo([]byte("late"), from); err != nil {
+			t.Fatalf("host.WriteTo() failed: %v", err)
+		}
+		for icmpErrors.Value() < i {
+			if time.Now().After(deadline) {
+				t.Fatalf("the sandbox sent %d ICMP errors, want %d", icmpErrors.Value(), i)
+			}
+			time.Sleep(time.Millisecond)
+		}
+		// Let the error arrive at netgofer.
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	conn, from = ask("second")
+	defer conn.Close()
+	if _, err := host.WriteTo([]byte("answer"), from); err != nil {
+		t.Fatalf("host.WriteTo() failed: %v", err)
+	}
+	if n, err := conn.Read(buf); err != nil || string(buf[:n]) != "answer" {
+		t.Fatalf("Read() = %q, %v; want %q", buf[:n], err, "answer")
+	}
+}
+
 func getSocketBroadcastOption(t *testing.T, conn net.Conn) int {
 	t.Helper()
 	sc, ok := conn.(syscall.Conn)

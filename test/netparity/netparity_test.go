@@ -105,7 +105,6 @@ const (
 	stillDials  = "netgofer still connects if the application gave up"
 	onlyPeer    = "netgofer only forwards datagrams of the address to which the application sent one"
 	usedUp      = "netgofer keeps closed UDP sockets for 30 seconds, and refuses everything when it has 4096 connections"
-	lateAnswer  = "netgofer drops a datagram if an earlier answer to the same port came after the socket was closed"
 	otherError  = "netgofer refuses a connection if its own connection fails for any reason"
 	noTimeout   = "TCP_USER_TIMEOUT only has an effect on the connection to netgofer"
 	noICMPv6    = "netstack ignores the ICMPv6 error for an unreachable address"
@@ -126,7 +125,7 @@ var knownFailures = []knownFailure{
 	{env: "netstack", role: "client", name: "udp/two sockets with the same peer", client: "socket 2: address already in use", reason: samePeer},
 	{env: "netgofer", role: "client", name: "udp/two sockets with the same peer", client: "socket 2: address already in use", reason: samePeer},
 	{env: "netstack", role: "client", name: "udp/receive while connecting again", client: "an answer is lost", random: true, reason: connectLoss},
-	{env: "netgofer", role: "client", name: "udp/receive while connecting again", server: "read: timeout", client: "an answer is lost", random: true, reason: connectLoss},
+	{env: "netgofer", role: "client", name: "udp/receive while connecting again", client: "an answer is lost", random: true, reason: connectLoss},
 	{env: "netstack", role: "client", name: "tcp/wait for the end", client: "poll did not return, now it has IN OUT RDHUP", reason: noWakeup},
 	{env: "netgofer", role: "client", name: "tcp/wait for the end", client: "poll did not return, now it has IN OUT RDHUP", reason: noWakeup},
 	{env: "netstack", role: "client", name: "tcp/client exits after sending", server: "data is missing", random: true, reason: lostAtExit},
@@ -148,7 +147,6 @@ var knownFailures = []knownFailure{
 	{env: "netgofer", role: "client", name: "tcp/addresses", client: "the address of the peer, the server sees another port", reason: otherPort},
 	{env: "netgofer", role: "client", name: "udp/addresses", client: "the server sees another port", reason: otherPort},
 	{env: "netgofer", role: "client", name: "udp/two servers", server: "different client ports", reason: otherPort},
-	{env: "netgofer", role: "client", name: "udp/same port after a late answer", server: "question 2: timeout", client: "timeout", reason: lateAnswer},
 	{env: "netgofer", role: "client", name: "udp/no listener", client: "timeout, timeout", reason: noICMPError},
 	// TODO(gvisor.dev/issues/15013): Remove this when gvisor.dev/pr/17844 is merged.
 	{env: "netgofer", role: "client", name: "tcp/connect again from the same port", server: "connection 2: timeout", client: "connection 2: timeout", reason: timeWait},

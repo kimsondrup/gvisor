@@ -17,6 +17,7 @@ package net
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/netip"
@@ -580,7 +581,7 @@ func (n *Netgofer) proxyOutboundUDP(ctx context.Context, c *gonet.UDPConn, origi
 	}
 
 	log.Debugf("Dynamically forwarding UDP datagrams to: %q", originalDst)
-	spliceUDP(c, hostConn, idleTimeout)
+	spliceUDP(sandboxUDPConn{c}, hostConn, idleTimeout)
 	log.Debugf("Dynamic UDP forwarding completed for: %q", originalDst)
 }
 
@@ -589,6 +590,36 @@ var udpBufPool = sync.Pool{
 		buf := make([]byte, maxUDPDatagramSize)
 		return &buf
 	},
+}
+
+// sandboxUDPConn is the side of a UDP flow that is connected to the sandbox.
+//
+// If the application closes its socket before an answer arrives, the sandbox sends an
+// ICMP error for the answer. The next call then returns this error and does nothing
+// else. The flow must not end because of that: the next datagram can be from a new
+// socket with the same port.
+type sandboxUDPConn struct {
+	*gonet.UDPConn
+}
+
+// Read implements net.Conn.Read.
+func (c sandboxUDPConn) Read(b []byte) (int, error) {
+	for {
+		n, err := c.UDPConn.Read(b)
+		var netErr net.Error
+		if err == nil || errors.Is(err, io.EOF) || (errors.As(err, &netErr) && netErr.Timeout()) {
+			return n, err
+		}
+	}
+}
+
+// Write implements net.Conn.Write.
+func (c sandboxUDPConn) Write(b []byte) (int, error) {
+	n, err := c.UDPConn.Write(b)
+	if err != nil {
+		n, err = c.UDPConn.Write(b)
+	}
+	return n, err
 }
 
 func spliceUDP(c1, c2 net.Conn, idleTimeout time.Duration) {

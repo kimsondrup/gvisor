@@ -609,6 +609,15 @@ func (s *Stack) SetTransportProtocolHandler(p tcpip.TransportProtocolNumber, h f
 	}
 }
 
+// TransportProtocolHandler returns the handler that SetTransportProtocolHandler
+// set for the given protocol, or nil.
+func (s *Stack) TransportProtocolHandler(p tcpip.TransportProtocolNumber) func(TransportEndpointID, *PacketBuffer) bool {
+	if state := s.transportProtocols[p]; state != nil {
+		return state.defaultHandler
+	}
+	return nil
+}
+
 // Clock returns the Stack's clock for retrieving the current time and
 // scheduling work.
 func (s *Stack) Clock() tcpip.Clock {

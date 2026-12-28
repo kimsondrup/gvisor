@@ -28,6 +28,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp/test/e2e"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp/testing/context"
+	"gvisor.dev/gvisor/pkg/waiter"
 )
 
 func TestForwarderSendMSSLessThanMTU(t *testing.T) {
@@ -208,6 +209,80 @@ func TestForwarderDroppedStats(t *testing.T) {
 	}
 	close(checkedStats)
 	<-done
+}
+
+// TestForwarderTimeWaitNewSyn checks that the forwarder gets a new connection with the
+// addresses and ports of a connection in TIME-WAIT.
+func TestForwarderTimeWaitNewSyn(t *testing.T) {
+	c := context.New(t, e2e.DefaultMTU)
+	defer c.Cleanup()
+
+	type result struct {
+		ep  tcpip.Endpoint
+		err tcpip.Error
+	}
+	results := make(chan result, 1)
+	s := c.Stack()
+	f := tcp.NewForwarder(s, 65536, 10, func(r *tcp.ForwarderRequest) {
+		ep, err := r.CreateEndpoint(&waiter.Queue{})
+		r.Complete(false)
+		results <- result{ep, err}
+	})
+	s.SetTransportProtocolHandler(tcp.ProtocolNumber, f.HandlePacket)
+
+	send := func(flags header.TCPFlags, seq, ack seqnum.Value) {
+		t.Helper()
+		c.SendPacket(nil, &context.Headers{
+			SrcPort: context.TestPort,
+			DstPort: context.StackPort,
+			Flags:   flags,
+			SeqNum:  seq,
+			AckNum:  ack,
+			RcvWnd:  30000,
+		})
+	}
+	// receive returns the sequence number of the next packet.
+	receive := func(flags header.TCPFlags, ack seqnum.Value) seqnum.Value {
+		t.Helper()
+		v := c.GetPacket()
+		defer v.Release()
+		checker.IPv4(t, v, checker.TCP(
+			checker.SrcPort(context.StackPort),
+			checker.DstPort(context.TestPort),
+			checker.TCPAckNum(uint32(ack)),
+			checker.TCPFlags(flags)))
+		return seqnum.Value(header.TCP(header.IPv4(v.AsSlice()).Payload()).SequenceNumber())
+	}
+	connect := func(iss seqnum.Value) (tcpip.Endpoint, seqnum.Value) {
+		t.Helper()
+		send(header.TCPFlagSyn, iss, 0)
+		irs := receive(header.TCPFlagSyn|header.TCPFlagAck, iss+1)
+		send(header.TCPFlagAck, iss+1, irs+1)
+		select {
+		case r := <-results:
+			if r.err != nil {
+				t.Fatalf("CreateEndpoint() failed: %s", r.err)
+			}
+			return r.ep, irs
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for the forwarder")
+			return nil, 0
+		}
+	}
+
+	// The endpoint closes first, so it is in TIME-WAIT at the end.
+	iss := seqnum.Value(context.TestInitialSequenceNumber)
+	ep, irs := connect(iss)
+	ep.Close()
+	receive(header.TCPFlagFin|header.TCPFlagAck, iss+1)
+	send(header.TCPFlagFin|header.TCPFlagAck, iss+1, irs+2)
+	receive(header.TCPFlagAck, iss+2)
+
+	// This SYN can be an old duplicate.
+	send(header.TCPFlagSyn, iss, 0)
+	c.CheckNoPacketTimeout("unexpected answer to an old SYN", 200*time.Millisecond)
+
+	c.EP, _ = connect(iss + 3)
 }
 
 func TestMain(m *testing.M) {

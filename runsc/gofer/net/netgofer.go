@@ -16,6 +16,7 @@
 package net
 
 import (
+	"container/list"
 	"context"
 	"io"
 	"net"
@@ -103,6 +104,7 @@ type Netgofer struct {
 	maxActiveConns int
 	udpIdleTimeout time.Duration
 	activeConns    chan struct{}
+	udpFlows       udpFlows
 	egressFilter   *egressfilter.Filter
 	ready          chan struct{}
 	dialContext    func(ctx context.Context, network, addr string) (net.Conn, error)
@@ -443,10 +445,9 @@ func (n *Netgofer) proxyOutboundRequest(ctx context.Context, r *tcp.ForwarderReq
 		return
 	}
 
-	select {
-	case n.activeConns <- struct{}{}:
+	if n.acquireConn() {
 		defer func() { <-n.activeConns }()
-	default:
+	} else {
 		log.Warningf("Rejecting connection to %q: max active connections (%d) reached", originalDst, cap(n.activeConns))
 		r.Complete(true)
 		return
@@ -494,6 +495,76 @@ func (n *Netgofer) proxyOutboundRequest(ctx context.Context, r *tcp.ForwarderReq
 	log.Debugf("Dynamic forwarding stream completed")
 }
 
+// udpFlows has the UDP flows that hold a slot of Netgofer.activeConns.
+type udpFlows struct {
+	mu sync.Mutex
+	// lru has the *gonet.UDPConn of each flow. The first one is idle for the
+	// longest time.
+	// +checklocks:mu
+	lru list.List
+	// +checklocks:mu
+	elements map[*gonet.UDPConn]*list.Element
+}
+
+func (f *udpFlows) add(c *gonet.UDPConn) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.elements == nil {
+		f.elements = make(map[*gonet.UDPConn]*list.Element)
+	}
+	f.elements[c] = f.lru.PushBack(c)
+}
+
+// use marks a flow as the last one that had a datagram.
+func (f *udpFlows) use(c *gonet.UDPConn) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if e, ok := f.elements[c]; ok {
+		f.lru.MoveToBack(e)
+	}
+}
+
+// remove returns false if the flow was evicted.
+func (f *udpFlows) remove(c *gonet.UDPConn) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	e, ok := f.elements[c]
+	if ok {
+		f.lru.Remove(e)
+		delete(f.elements, c)
+	}
+	return ok
+}
+
+// evict ends the flow that is idle for the longest time. The caller gets its slot.
+// It returns false if there is no flow.
+func (f *udpFlows) evict() bool {
+	f.mu.Lock()
+	e := f.lru.Front()
+	if e == nil {
+		f.mu.Unlock()
+		return false
+	}
+	c := f.lru.Remove(e).(*gonet.UDPConn)
+	delete(f.elements, c)
+	f.mu.Unlock()
+	_ = c.Close()
+	return true
+}
+
+// acquireConn gets a slot for a new connection. If there is none, it evicts a UDP
+// flow: UDP has no end of a connection, so most flows only wait for their idle
+// timeout, for example after a DNS answer. This is similar to early_drop() in Linux,
+// which drops short flows if the connection tracking table is full.
+func (n *Netgofer) acquireConn() bool {
+	select {
+	case n.activeConns <- struct{}{}:
+		return true
+	default:
+		return n.udpFlows.evict()
+	}
+}
+
 func (n *Netgofer) handleOutboundUDPRequest(ctx context.Context, wg *sync.WaitGroup, wgMu *sync.Mutex, stopping *bool, rejectLog log.Logger, r *udp.ForwarderRequest) bool {
 	originalDst := r.ID().Local
 	if log.IsLogging(log.Debug) {
@@ -510,9 +581,7 @@ func (n *Netgofer) handleOutboundUDPRequest(ctx context.Context, wg *sync.WaitGr
 		wgMu.Unlock()
 		return false
 	}
-	select {
-	case n.activeConns <- struct{}{}:
-	default:
+	if !n.acquireConn() {
 		wgMu.Unlock()
 		rejectLog.Warningf("Rejecting UDP flow to %q: max active connections (%d) reached", originalDst, cap(n.activeConns))
 		return false
@@ -529,9 +598,16 @@ func (n *Netgofer) handleOutboundUDPRequest(ctx context.Context, wg *sync.WaitGr
 	wgMu.Unlock()
 
 	c := gonet.NewUDPConn(&wq, ep)
+	n.udpFlows.add(c)
 	go func() {
 		defer wg.Done()
-		defer func() { <-n.activeConns }()
+		defer func() {
+			// If the flow was evicted, its slot already belongs to another
+			// connection.
+			if n.udpFlows.remove(c) {
+				<-n.activeConns
+			}
+		}()
 		defer c.Close()
 		n.proxyOutboundUDP(ctx, c, originalDst)
 	}()
@@ -580,7 +656,7 @@ func (n *Netgofer) proxyOutboundUDP(ctx context.Context, c *gonet.UDPConn, origi
 	}
 
 	log.Debugf("Dynamically forwarding UDP datagrams to: %q", originalDst)
-	spliceUDP(c, hostConn, idleTimeout)
+	spliceUDP(c, hostConn, idleTimeout, func() { n.udpFlows.use(c) })
 	log.Debugf("Dynamic UDP forwarding completed for: %q", originalDst)
 }
 
@@ -591,7 +667,9 @@ var udpBufPool = sync.Pool{
 	},
 }
 
-func spliceUDP(c1, c2 net.Conn, idleTimeout time.Duration) {
+// spliceUDP copies datagrams in both directions until neither side sent one for
+// idleTimeout. It calls onDatagram for each datagram.
+func spliceUDP(c1, c2 net.Conn, idleTimeout time.Duration, onDatagram func()) {
 	var (
 		mu           sync.Mutex
 		lastDeadline time.Time
@@ -619,6 +697,7 @@ func spliceUDP(c1, c2 net.Conn, idleTimeout time.Duration) {
 			nr, err := src.Read(buf)
 			if nr > 0 || err == nil {
 				refreshDeadlines(false)
+				onDatagram()
 				if _, werr := dst.Write(buf[:nr]); werr != nil {
 					break
 				}

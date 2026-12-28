@@ -931,125 +931,135 @@ func TestProxyRejectsDisallowedDestinations(t *testing.T) {
 	}
 }
 
-func TestProxyLimitsUDPConnections(t *testing.T) {
-	udpPC, err := net.ListenPacket("udp4", "127.0.0.1:0")
+// TestProxyEvictsUDPFlows checks that a new connection gets the slot of the UDP flow
+// that is idle for the longest time, but never the slot of a TCP connection.
+func TestProxyEvictsUDPFlows(t *testing.T) {
+	udpServer, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("net.ListenPacket() failed: %v", err)
 	}
-	defer udpPC.Close()
+	defer udpServer.Close()
 	go func() {
-		buf := make([]byte, 2048)
+		buf := make([]byte, 256)
 		for {
-			nr, peer, err := udpPC.ReadFrom(buf)
+			nr, peer, err := udpServer.ReadFrom(buf)
 			if err != nil {
 				return
 			}
-			if _, err := udpPC.WriteTo(buf[:nr], peer); err != nil {
-				return
-			}
+			_, _ = udpServer.WriteTo(buf[:nr], peer)
 		}
 	}()
-
-	tcpLn, err := net.Listen("tcp", "127.0.0.1:0")
+	tcpServer, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("net.Listen() failed: %v", err)
 	}
-	defer tcpLn.Close()
-	go func() {
-		for {
-			conn, err := tcpLn.Accept()
-			if err != nil {
-				return
-			}
-			_ = conn.Close()
-		}
-	}()
+	defer tcpServer.Close()
 
-	udpDialed := make(chan struct{}, 10)
-	countingDial := func(ctx context.Context, network, addr string) (net.Conn, error) {
-		if strings.HasPrefix(network, "udp") {
-			udpDialed <- struct{}{}
-		}
-		return dialLoopback(ctx, network, addr)
-	}
-
-	clientStack := startInProcessProxy(t, &Netgofer{
+	dialed := make(chan net.Conn, 10)
+	n := Netgofer{
 		maxActiveConns: 2,
-		dialContext:    countingDial,
-	})
-
-	udpTarget := tcpip.FullAddress{
-		NIC:  1,
-		Addr: testServerAddr4,
-		Port: uint16(udpPC.LocalAddr().(*net.UDPAddr).Port),
+		dialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := dialLoopback(ctx, network, addr)
+			if err == nil {
+				dialed <- conn
+			}
+			return conn, err
+		},
 	}
-	dialAndEcho := func(payload string) *gonet.UDPConn {
+	clientStack := startInProcessProxy(t, &n)
+
+	dialUDP := func() *gonet.UDPConn {
 		t.Helper()
-		conn, err := gonet.DialUDP(clientStack, nil, &udpTarget, ipv4.ProtocolNumber)
+		target := tcpip.FullAddress{NIC: 1, Addr: testServerAddr4, Port: uint16(udpServer.LocalAddr().(*net.UDPAddr).Port)}
+		conn, err := gonet.DialUDP(clientStack, nil, &target, ipv4.ProtocolNumber)
 		if err != nil {
 			t.Fatalf("gonet.DialUDP() failed: %v", err)
 		}
 		t.Cleanup(func() { _ = conn.Close() })
-		if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
-			t.Fatalf("SetDeadline() failed: %v", err)
-		}
-		if _, err := conn.Write([]byte(payload)); err != nil {
-			t.Fatalf("Write(%q) failed: %v", payload, err)
-		}
-		buf := make([]byte, 256)
-		nr, err := conn.Read(buf)
-		if err != nil || string(buf[:nr]) != payload {
-			t.Fatalf("Read() = %q, %v; want %q", buf[:nr], err, payload)
-		}
 		return conn
 	}
-
-	_ = dialAndEcho("udp-flow-1")
-	_ = dialAndEcho("udp-flow-2")
-	for i := 0; i < 2; i++ {
-		select {
-		case <-udpDialed:
-		default:
-			t.Fatalf("expected 2 UDP outbound dials, got %d", i)
+	echo := func(conn *gonet.UDPConn, timeout time.Duration) error {
+		if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
+			return err
+		}
+		if _, err := conn.Write([]byte("a")); err != nil {
+			return err
+		}
+		_, err := conn.Read(make([]byte, 1))
+		return err
+	}
+	// newFlow returns a flow and its socket on the host.
+	newFlow := func() (*gonet.UDPConn, net.Conn) {
+		t.Helper()
+		conn := dialUDP()
+		if err := echo(conn, 5*time.Second); err != nil {
+			t.Fatalf("new UDP flow: %v", err)
+		}
+		return conn, <-dialed
+	}
+	dialTCP := func() (*gonet.TCPConn, error) {
+		target := tcpip.FullAddress{NIC: 1, Addr: testServerAddr4, Port: uint16(tcpServer.Addr().(*net.TCPAddr).Port)}
+		conn, err := gonet.DialTCP(clientStack, target, ipv4.ProtocolNumber)
+		if err == nil {
+			t.Cleanup(func() { _ = conn.Close() })
+		}
+		return conn, err
+	}
+	isClosed := func(host net.Conn) bool {
+		_, err := host.(syscall.Conn).SyscallConn()
+		if err == nil {
+			err = host.SetDeadline(time.Time{})
+		}
+		return errors.Is(err, net.ErrClosed)
+	}
+	waitFor := func(what string, done func() bool) {
+		t.Helper()
+		for deadline := time.Now().Add(5 * time.Second); !done(); time.Sleep(time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting until %s", what)
+			}
 		}
 	}
 
-	// With maxActiveConns=2 occupied by the 2 active UDP flows, a 3rd UDP flow
-	// should not be dialed.
-	conn3, err := gonet.DialUDP(clientStack, nil, &udpTarget, ipv4.ProtocolNumber)
+	flow1, host1 := newFlow()
+	_, host2 := newFlow()
+	// Now the second flow is idle for a longer time.
+	if err := echo(flow1, 5*time.Second); err != nil {
+		t.Fatalf("first UDP flow: %v", err)
+	}
+	_, host3 := newFlow()
+	waitFor("the second flow is closed", func() bool { return isClosed(host2) })
+	if isClosed(host1) {
+		t.Fatal("the first flow was closed, but the second one was idle for a longer time")
+	}
+	if err := echo(flow1, 5*time.Second); err != nil {
+		t.Fatalf("first UDP flow after the eviction: %v", err)
+	}
+
+	tcp1, err := dialTCP()
 	if err != nil {
-		t.Fatalf("third gonet.DialUDP() failed: %v", err)
+		t.Fatalf("first TCP connection: %v", err)
 	}
-	defer conn3.Close()
-	if _, err := conn3.Write([]byte("udp-flow-3")); err != nil {
-		t.Fatalf("third conn.Write() failed: %v", err)
+	waitFor("the third flow is closed", func() bool { return isClosed(host3) })
+	tcp2, err := dialTCP()
+	if err != nil {
+		t.Fatalf("second TCP connection: %v", err)
+	}
+	waitFor("the first flow is closed", func() bool { return isClosed(host1) })
+
+	// TCP connections keep their slots.
+	if _, err := dialTCP(); err == nil {
+		t.Error("third TCP connection succeeded with maxActiveConns=2")
+	}
+	if err := echo(dialUDP(), 100*time.Millisecond); err == nil {
+		t.Error("UDP flow succeeded while TCP connections had all slots")
 	}
 
-	// Shared activeConns limit also rejects a subsequent TCP dial; completing the
-	// TCP dial attempt acts as a dispatcher fence after conn3's UDP packet.
-	tcpTarget := tcpip.FullAddress{
-		NIC:  1,
-		Addr: testServerAddr4,
-		Port: uint16(tcpLn.Addr().(*net.TCPAddr).Port),
-	}
-	if tcpConn, err := gonet.DialTCP(clientStack, tcpTarget, ipv4.ProtocolNumber); err == nil {
-		_ = tcpConn.Close()
-		t.Fatalf("DialTCP succeeded while 2 UDP flows occupied maxActiveConns=2")
-	}
-
-	select {
-	case <-udpDialed:
-		t.Fatal("third UDP flow was dialed while maxActiveConns=2 was full")
-	default:
-	}
-
-	if err := conn3.SetReadDeadline(time.Now().Add(50 * time.Millisecond)); err != nil {
-		t.Fatalf("SetReadDeadline() failed: %v", err)
-	}
-	buf := make([]byte, 256)
-	if nr, err := conn3.Read(buf); err == nil {
-		t.Fatalf("third UDP flow unexpectedly received %q while maxActiveConns=2 was full", buf[:nr])
-	}
+	// Each slot is returned once.
+	_ = tcp1.Close()
+	_ = tcp2.Close()
+	_ = tcpServer.Close()
+	waitFor("all slots are free", func() bool { return len(n.activeConns) == 0 })
 }
 
 func TestProxyUDPIdleTimeout(t *testing.T) {

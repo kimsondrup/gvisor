@@ -1553,6 +1553,14 @@ func (e *Endpoint) handleTimeWaitSegments() (extendTimeWait bool, reuseTW func()
 					}
 				}
 			}
+			// Without a listening endpoint, the SYN is for the default handler,
+			// like a SYN for which there is no endpoint.
+			if handler := e.stack.TransportProtocolHandler(info.TransProto); handler != nil {
+				return false, func() {
+					defer s.DecRef()
+					handler(s.id, s.pkt)
+				}
+			}
 		}
 		if extTW {
 			extendTimeWait = true

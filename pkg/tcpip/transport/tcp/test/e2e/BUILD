@@ -91,6 +91,7 @@ go_test(
         "//pkg/tcpip/seqnum",
         "//pkg/tcpip/transport/tcp",
         "//pkg/tcpip/transport/tcp/testing/context",
+        "//pkg/waiter",
     ],
 )
 

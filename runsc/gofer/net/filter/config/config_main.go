@@ -173,6 +173,11 @@ func proxyModeFilters() seccomp.SyscallRules {
 			},
 			seccomp.PerArg{
 				seccomp.AnyValue{}, // fd
+				seccomp.EqualTo(unix.SOL_SOCKET),
+				seccomp.EqualTo(unix.SO_LINGER),
+			},
+			seccomp.PerArg{
+				seccomp.AnyValue{}, // fd
 				seccomp.EqualTo(unix.IPPROTO_IPV6),
 				seccomp.EqualTo(unix.IPV6_V6ONLY),
 			},

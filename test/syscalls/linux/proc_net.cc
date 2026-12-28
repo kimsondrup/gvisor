@@ -786,6 +786,117 @@ TEST(ProcNetSnmp, CheckSnmp) {
   EXPECT_EQ(value_count, 1);
 }
 
+// GetSNMP6Metric returns the metric `item` from the contents of
+// /proc/net/snmp6.
+PosixErrorOr<uint64_t> GetSNMP6Metric(const std::string& snmp6,
+                                      absl::string_view item) {
+  for (absl::string_view line : absl::StrSplit(snmp6, '\n')) {
+    std::vector<absl::string_view> fields =
+        absl::StrSplit(line, absl::ByAnyChar("\t "), absl::SkipEmpty());
+    uint64_t val;
+    if (fields.size() == 2 && fields[0] == item &&
+        absl::SimpleAtoi(fields[1], &val)) {
+      return val;
+    }
+  }
+  return PosixError(EINVAL,
+                    absl::StrCat("failed to find ", item, " in: ", snmp6));
+}
+
+TEST(ProcNetSnmp6, Format) {
+  SKIP_IF(access("/proc/net/if_inet6", F_OK) != 0);
+
+  std::string contents =
+      ASSERT_NO_ERRNO_AND_VALUE(GetContents("/proc/net/snmp6"));
+  EXPECT_THAT(contents, ::testing::StartsWith("Ip6InReceives"));
+  for (absl::string_view line :
+       absl::StrSplit(contents, '\n', absl::SkipEmpty())) {
+    // The name has 32 characters or more, with spaces at the end.
+    EXPECT_THAT(std::string(line),
+                ::testing::MatchesRegex("[A-Za-z0-9]+ *\t[0-9]+"));
+    EXPECT_GE(line.find('\t'), 32) << line;
+  }
+}
+
+// SendToClosedPort sends an IPv6 datagram on the loopback device to a port on
+// which nobody listens, and waits for the ICMPv6 error.
+void SendToClosedPort() {
+  // Bind and close a socket to get such a port.
+  FileDescriptor unused =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET6, SOCK_DGRAM, 0));
+  struct sockaddr_in6 addr = {};
+  addr.sin6_family = AF_INET6;
+  addr.sin6_addr = in6addr_loopback;
+  ASSERT_THAT(bind(unused.get(), AsSockAddr(&addr), sizeof(addr)),
+              SyscallSucceeds());
+  socklen_t len = sizeof(addr);
+  ASSERT_THAT(getsockname(unused.get(), AsSockAddr(&addr), &len),
+              SyscallSucceeds());
+  unused.reset();
+
+  FileDescriptor s = ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET6, SOCK_DGRAM, 0));
+  struct timeval timeout = {.tv_sec = 10};
+  ASSERT_THAT(
+      setsockopt(s.get(), SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)),
+      SyscallSucceeds());
+  ASSERT_THAT(connect(s.get(), AsSockAddr(&addr), sizeof(addr)),
+              SyscallSucceeds());
+  ASSERT_THAT(send(s.get(), "a", 1, 0), SyscallSucceedsWithValue(1));
+  char c;
+  ASSERT_THAT(RetryEINTR(recv)(s.get(), &c, 1, 0),
+              SyscallFailsWithErrno(ECONNREFUSED));
+}
+
+// The loopback device sends and receives both the datagram and the ICMPv6
+// error, so all these counters increase.
+TEST(ProcNetSnmp6, DestUnreachable) {
+  SKIP_IF(IsRunningWithHostinet());
+  SKIP_IF(access("/proc/net/if_inet6", F_OK) != 0);
+
+  // TODO(gvisor.dev/issue/866): epsocket metrics are not savable.
+  DisableSave ds;
+
+  std::string before =
+      ASSERT_NO_ERRNO_AND_VALUE(GetContents("/proc/net/snmp6"));
+  ASSERT_NO_FATAL_FAILURE(SendToClosedPort());
+  std::string after = ASSERT_NO_ERRNO_AND_VALUE(GetContents("/proc/net/snmp6"));
+
+  for (const char* item :
+       {"Icmp6OutDestUnreachs", "Icmp6InDestUnreachs", "Ip6InReceives",
+        "Ip6InDelivers", "Ip6OutRequests"}) {
+    // Other tests can use the network at the same time, so accept a larger
+    // value.
+    EXPECT_GT(ASSERT_NO_ERRNO_AND_VALUE(GetSNMP6Metric(after, item)),
+              ASSERT_NO_ERRNO_AND_VALUE(GetSNMP6Metric(before, item)))
+        << item;
+  }
+}
+
+// Each network namespace has its own counters.
+TEST(ProcNetSnmp6, NetworkNamespace) {
+  SKIP_IF(IsRunningWithHostinet());
+  SKIP_IF(access("/proc/net/if_inet6", F_OK) != 0);
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  DisableSave ds;
+
+  ASSERT_NO_FATAL_FAILURE(SendToClosedPort());
+  EXPECT_THAT(
+      InForkedProcess([] {
+        TEST_PCHECK(unshare(CLONE_NEWNET) == 0);
+        PosixErrorOr<std::string> contents =
+            GetContents("/proc/self/net/snmp6");
+        TEST_CHECK(contents.ok());
+        for (const char* item : {"Icmp6OutDestUnreachs", "Icmp6InDestUnreachs",
+                                 "Ip6InReceives", "Ip6OutRequests"}) {
+          PosixErrorOr<uint64_t> value =
+              GetSNMP6Metric(contents.ValueOrDie(), item);
+          TEST_CHECK(value.ok());
+          TEST_CHECK_MSG(value.ValueOrDie() == 0, item);
+        }
+      }),
+      IsPosixErrorOkAndHolds(0));
+}
+
 TEST(ProcSysNetIpv4Recovery, Exists) {
   EXPECT_THAT(open("/proc/sys/net/ipv4/tcp_recovery", O_RDONLY),
               SyscallSucceeds());

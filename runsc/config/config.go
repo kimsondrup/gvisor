@@ -198,6 +198,16 @@ type Config struct {
 	// an AF_PACKET socket.
 	NetworkProxyPath string `flag:"network-proxy-path"`
 
+	// NetgoferInbound specifies which connections from the host network netgofer
+	// forwards to the sandbox. If it is enabled and netgofer exits, the sandbox
+	// exits too.
+	NetgoferInbound NetgoferInboundMode `flag:"netgofer-inbound"`
+
+	// NetgoferInboundExcludePorts is a comma-separated list of ports on which
+	// netgofer never listens. Other processes in the host network namespace of the
+	// sandbox can need them.
+	NetgoferInboundExcludePorts string `flag:"netgofer-inbound-exclude-ports"`
+
 	// PasstBinary is the absolute path of the passt binary
 	// (https://passt.top). In rootless mode with sandbox networking, runsc
 	// starts passt and netgofer (in passt mode) for outbound IPv4 access. If
@@ -679,6 +689,15 @@ func (c *Config) Validate() error {
 		if c.XDP.Mode != XDPModeOff {
 			return fmt.Errorf("netgofer flag is incompatible with XDP")
 		}
+	}
+	if !c.Netgofer.Enabled() && c.NetgoferInbound.Enabled() {
+		return fmt.Errorf("netgofer-inbound flag requires the netgofer flag")
+	}
+	if c.NetgoferInboundExcludePorts != "" && !c.NetgoferInbound.Enabled() {
+		return fmt.Errorf("netgofer-inbound-exclude-ports flag requires the netgofer-inbound flag")
+	}
+	if _, err := c.NetgoferInboundExcludedPorts(); err != nil {
+		return err
 	}
 	if c.PasstBinary != "" && !filepath.IsAbs(c.PasstBinary) {
 		return fmt.Errorf("passt-binary must be an absolute path, got %q", c.PasstBinary)
@@ -2308,6 +2327,58 @@ func (p StateEnginePolicy) String() string {
 	}
 }
 
+// NetgoferInboundMode specifies which inbound connections netgofer forwards.
+type NetgoferInboundMode int
+
+const (
+	// NetgoferInboundOff forwards no inbound connections.
+	NetgoferInboundOff NetgoferInboundMode = iota
+
+	// NetgoferInboundListeners forwards inbound TCP connections for the ports
+	// that the sandbox listens on.
+	NetgoferInboundListeners
+)
+
+// Enabled reports whether netgofer forwards inbound connections.
+func (n NetgoferInboundMode) Enabled() bool {
+	return n != NetgoferInboundOff
+}
+
+// Ptr returns a pointer to n.
+func (n NetgoferInboundMode) Ptr() *NetgoferInboundMode {
+	return &n
+}
+
+// Get implements flag.Getter.
+func (n *NetgoferInboundMode) Get() any {
+	return *n
+}
+
+// String implements flag.Getter.
+func (n NetgoferInboundMode) String() string {
+	switch n {
+	case NetgoferInboundOff:
+		return "off"
+	case NetgoferInboundListeners:
+		return "listeners"
+	default:
+		panic(fmt.Sprintf("invalid netgofer inbound mode %d", n))
+	}
+}
+
+// Set implements flag.Getter. Set(String()) should be idempotent.
+func (n *NetgoferInboundMode) Set(v string) error {
+	switch v {
+	case "", "off":
+		*n = NetgoferInboundOff
+	case "listeners":
+		*n = NetgoferInboundListeners
+	default:
+		return fmt.Errorf("invalid netgofer inbound mode %q (must be one of: off, listeners)", v)
+	}
+	return nil
+}
+
 // NetgoferMode specifies whether and how the netgofer UDS proxy is used.
 type NetgoferMode int
 
@@ -2372,4 +2443,20 @@ func (n *NetgoferMode) Set(v string) error {
 		return fmt.Errorf("invalid netgofer mode %q (must be one of: off, proxy, proxy-loopback)", v)
 	}
 	return nil
+}
+
+// NetgoferInboundExcludedPorts returns the ports in NetgoferInboundExcludePorts.
+func (c *Config) NetgoferInboundExcludedPorts() ([]uint16, error) {
+	if c.NetgoferInboundExcludePorts == "" {
+		return nil, nil
+	}
+	var ports []uint16
+	for _, s := range strings.Split(c.NetgoferInboundExcludePorts, ",") {
+		port, err := strconv.ParseUint(strings.TrimSpace(s), 10, 16)
+		if err != nil || port == 0 {
+			return nil, fmt.Errorf("invalid port %q in netgofer-inbound-exclude-ports", s)
+		}
+		ports = append(ports, uint16(port))
+	}
+	return ports, nil
 }

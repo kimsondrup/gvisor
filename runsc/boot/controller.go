@@ -110,7 +110,7 @@ func (c *controller) registerHandlers() {
 		c.srv.Register(&Network{
 			Stack:       eps.Stack,
 			Kernel:      l.k,
-			killSandbox: l.killSandbox,
+			killSandbox: l.netgoferGone,
 		})
 	}
 

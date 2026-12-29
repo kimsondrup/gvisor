@@ -22,6 +22,7 @@ import (
 	"net"
 	"net/netip"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -57,6 +58,10 @@ const (
 	// known. It matches the conventional Ethernet MTU.
 	DefaultMTU = 1500
 
+	// inboundGCPercent makes the garbage collector run more often than by default,
+	// because clients can make netgofer use much memory.
+	inboundGCPercent = 50
+
 	// keepAlivePeriod is the TCP keepalive interval applied to proxied host
 	// connections for the peer to send FIN/RST before disappearing.
 	keepAlivePeriod = 30 * time.Second
@@ -75,6 +80,14 @@ const (
 
 var netgoferCaps = &specs.LinuxCapabilities{}
 
+// inboundCaps lets netgofer listen on ports below
+// net.ipv4.ip_unprivileged_port_start.
+var inboundCaps = &specs.LinuxCapabilities{
+	Bounding:  []string{"CAP_NET_BIND_SERVICE"},
+	Effective: []string{"CAP_NET_BIND_SERVICE"},
+	Permitted: []string{"CAP_NET_BIND_SERVICE"},
+}
+
 // Netgofer implements subcommands.Command for the "netgofer" command.
 //
 // netgofer acts as a network proxy for gVisor sandboxes (runsc)
@@ -90,8 +103,8 @@ var netgoferCaps = &specs.LinuxCapabilities{}
 // passt.go.
 //
 // Limitations:
-//   - Only outbound TCP and UDP traffic is supported. ICMP and inbound
-//     connections are not supported.
+//   - Only TCP and UDP traffic is supported. Inbound traffic is only supported
+//     for TCP, and if --listeners-fd is set. See inbound.go.
 //   - Link-local destinations (169.254.0.0/16 and fe80::/10, including GCE
 //     metadata DNS 169.254.169.254 and NodeLocal DNSCache 169.254.20.10) are
 //     blocked by the egress filter.
@@ -102,6 +115,7 @@ type Netgofer struct {
 
 	udsFD          int
 	passtFD        int
+	listenersFD    int
 	mtu            int
 	applyCaps      bool
 	allowLoopback  bool
@@ -110,8 +124,15 @@ type Netgofer struct {
 	udpIdleTimeout time.Duration
 	// drainTimeout is how long one side of a TCP connection can take no data after
 	// the other side is gone.
-	drainTimeout   time.Duration
+	drainTimeout time.Duration
+
+	// inboundKeepAlive replaces keepAlivePeriod for inbound connections if it is
+	// not zero. Only tests set it.
+	inboundKeepAlive time.Duration
+	// inboundAddrs is a comma-separated list of the addresses of the sandbox.
+	inboundAddrs   string
 	activeConns    chan struct{}
+	inbound        *inboundProxy
 	egressFilter   *egressfilter.Filter
 	ready          chan struct{}
 	dialContext    func(ctx context.Context, network, addr string) (net.Conn, error)
@@ -138,9 +159,11 @@ func (*Netgofer) Usage() string {
 func (n *Netgofer) SetFlags(f *flag.FlagSet) {
 	f.IntVar(&n.udsFD, "uds-fd", -1, "FD of the host side UDS")
 	f.IntVar(&n.passtFD, "passt-fd", -1, "FD of a connected SOCK_STREAM socket to passt. If set, netgofer runs in passt mode")
+	f.IntVar(&n.listenersFD, "listeners-fd", -1, "FD of a SOCK_SEQPACKET socket on which the sandbox sends its listeners. If set, netgofer forwards inbound connections to them")
 	f.IntVar(&n.mtu, "mtu", DefaultMTU, "MTU for the network interface")
 	f.BoolVar(&n.applyCaps, "apply-caps", true, "if true, apply capabilities to restrict what the netgofer process can do")
-	f.IntVar(&n.maxActiveConns, "max-active-conns", defaultMaxActiveConns, "maximum number of concurrent active connections")
+	f.IntVar(&n.maxActiveConns, "max-active-conns", defaultMaxActiveConns, "maximum number of concurrent outbound connections and flows. Inbound TCP connections have a separate limit of the same size")
+	f.StringVar(&n.inboundAddrs, "inbound-addrs", "", "comma-separated list of the addresses that the sandbox has on its link to netgofer. netgofer listens only on these addresses")
 	n.profileFDs.SetFromFlags(f)
 	f.BoolVar(&n.allowLoopback, "allow-loopback", false, "if true, allow forwarding traffic destined to loopback addresses in the netgofer network namespace")
 }
@@ -181,22 +204,21 @@ func (n *Netgofer) Execute(_ context.Context, f *flag.FlagSet, args ...any) subc
 	if n.applyCaps {
 		if config.CgoEnabled {
 			log.Warningf("PERF: Need to re-exec in order to drop capabilities, due to cgo build. This slows down gVisor startup. Use a pure-Go gVisor build for faster startup.")
-			// Clear FD_CLOEXEC so udsFD and passtFD survive re-exec.
-			if _, _, errno := unix.RawSyscall(unix.SYS_FCNTL, uintptr(n.udsFD), unix.F_SETFD, 0); errno != 0 {
-				n.closeFDs()
-				return util.Errorf("error clearing CLOEXEC on udsFD: %v", errno)
-			}
-			if n.passtFD >= 0 {
-				if _, _, errno := unix.RawSyscall(unix.SYS_FCNTL, uintptr(n.passtFD), unix.F_SETFD, 0); errno != 0 {
+			// Clear FD_CLOEXEC so that the FDs survive re-exec.
+			for _, fd := range []int{n.udsFD, n.passtFD, n.listenersFD} {
+				if fd < 0 {
+					continue
+				}
+				if _, _, errno := unix.RawSyscall(unix.SYS_FCNTL, uintptr(fd), unix.F_SETFD, 0); errno != 0 {
 					n.closeFDs()
-					return util.Errorf("error clearing CLOEXEC on passtFD: %v", errno)
+					return util.Errorf("error clearing CLOEXEC on FD %d: %v", fd, errno)
 				}
 			}
 			reexecArgs := sandboxsetup.PrepareArgs(n.Name(), f, map[string]string{"apply-caps": "false"})
-			util.Fatalf("setCapsAndCallSelf(%v, %v): %v", reexecArgs, netgoferCaps, sandboxsetup.SetCapsAndCallSelf(reexecArgs, netgoferCaps))
+			util.Fatalf("setCapsAndCallSelf(%v, %v): %v", reexecArgs, n.caps(), sandboxsetup.SetCapsAndCallSelf(reexecArgs, n.caps()))
 			panic("unreachable")
 		}
-		if err := sandboxsetup.ApplyCapsAllThreads(netgoferCaps, nil); err != nil {
+		if err := sandboxsetup.ApplyCapsAllThreads(n.caps(), nil); err != nil {
 			n.closeFDs()
 			return util.Errorf("dropping capabilities: %v", err)
 		}
@@ -218,6 +240,14 @@ func (n *Netgofer) Execute(_ context.Context, f *flag.FlagSet, args ...any) subc
 	return n.runProxyMode(conf)
 }
 
+// caps returns the capabilities that netgofer keeps.
+func (n *Netgofer) caps() *specs.LinuxCapabilities {
+	if n.listenersFD >= 0 {
+		return inboundCaps
+	}
+	return netgoferCaps
+}
+
 // closeFDs closes the FDs that netgofer received from runsc. Execute calls it
 // on error paths before the FDs are handed to a run mode.
 func (n *Netgofer) closeFDs() {
@@ -226,6 +256,9 @@ func (n *Netgofer) closeFDs() {
 	}
 	if n.passtFD >= 0 {
 		_ = unix.Close(n.passtFD)
+	}
+	if n.listenersFD >= 0 {
+		_ = unix.Close(n.listenersFD)
 	}
 }
 
@@ -325,6 +358,26 @@ func (n *Netgofer) runProxyMode(conf *config.Config) subcommands.ExitStatus {
 	}
 	n.activeConns = make(chan struct{}, maxActive)
 
+	if n.listenersFD >= 0 {
+		addrs, err := parseAddrs(n.inboundAddrs)
+		if err != nil {
+			log.Warningf("Failed to parse --inbound-addrs: %v", err)
+			return subcommands.ExitFailure
+		}
+		if n.inbound, err = newInboundProxy(st, n.listenersFD, addrs, maxActive); err != nil {
+			log.Warningf("Failed to initialize inbound proxy: %v", err)
+			return subcommands.ExitFailure
+		}
+		if n.inbound.excludedPorts, err = conf.NetgoferInboundExcludedPorts(); err != nil {
+			log.Warningf("Failed to initialize inbound proxy: %v", err)
+			return subcommands.ExitFailure
+		}
+		debug.SetGCPercent(inboundGCPercent)
+		if n.inboundKeepAlive > 0 {
+			n.inbound.keepAlive = n.inboundKeepAlive
+		}
+	}
+
 	tcpForwarder := tcp.NewForwarder(st, 0, maxInFlightConns, func(r *tcp.ForwarderRequest) {
 		wgMu.Lock()
 		if stopping {
@@ -378,6 +431,7 @@ func (n *Netgofer) runProxyMode(conf *config.Config) subcommands.ExitStatus {
 			ProfileEnabled: conf.ProfileEnable || n.profileEnabled,
 			CgoEnabled:     config.CgoEnabled,
 			Mode:           netgoferfilter.ProxyMode,
+			Inbound:        n.inbound != nil,
 		}); err != nil {
 			log.Warningf("Failed to install seccomp filters: %v", err)
 			return subcommands.ExitFailure
@@ -404,6 +458,9 @@ func (n *Netgofer) runProxyMode(conf *config.Config) subcommands.ExitStatus {
 	}
 
 	log.Infof("TCP and UDP forwarders registered")
+	if n.inbound != nil {
+		wg.Go(func() { n.inbound.run(ctx) })
+	}
 	if n.ready != nil {
 		close(n.ready)
 	}
@@ -426,6 +483,22 @@ func (n *Netgofer) runProxyMode(conf *config.Config) subcommands.ExitStatus {
 	}
 	log.Infof("UDS socket peer closed (Sandbox exited). Proxy exiting...")
 	return subcommands.ExitSuccess
+}
+
+// parseAddrs parses a comma-separated list of addresses.
+func parseAddrs(list string) ([]netip.Addr, error) {
+	if list == "" {
+		return nil, nil
+	}
+	var addrs []netip.Addr
+	for _, s := range strings.Split(list, ",") {
+		a, err := netip.ParseAddr(s)
+		if err != nil {
+			return nil, err
+		}
+		addrs = append(addrs, a)
+	}
+	return addrs, nil
 }
 
 // proxyOutboundRequest forwards a single intercepted TCP connection from the
@@ -467,6 +540,9 @@ func (n *Netgofer) proxyOutboundRequest(ctx context.Context, r *tcp.ForwarderReq
 			Timeout:   defaultDialTimeout,
 			KeepAlive: keepAlivePeriod,
 		}
+		if n.inbound != nil {
+			dialer.Control = reuseAddressControl
+		}
 		dial = dialer.DialContext
 	}
 	// Netgofer to host connection.
@@ -507,7 +583,7 @@ func (n *Netgofer) proxyOutboundRequest(ctx context.Context, r *tcp.ForwarderReq
 	if drainTimeout <= 0 {
 		drainTimeout = defaultDrainTimeout
 	}
-	splice(sandboxTCPConn{TCPConn: c, ctx: ctx, ep: ep, drainTimeout: drainTimeout}, host, drainTimeout)
+	splice(outboundTCPConn{TCPConn: c, ctx: ctx, ep: ep, drainTimeout: drainTimeout}, host, drainTimeout)
 	log.Debugf("Dynamic forwarding stream completed")
 }
 
@@ -553,6 +629,18 @@ func (n *Netgofer) handleOutboundUDPRequest(ctx context.Context, wg *sync.WaitGr
 		n.proxyOutboundUDP(ctx, c, originalDst)
 	}()
 	return true
+}
+
+// reuseAddressControl lets the sandbox listen on the port that the host chose for
+// an outbound connection. The sandbox does not know that this port is in use.
+func reuseAddressControl(_, _ string, c syscall.RawConn) error {
+	var sockoptErr error
+	if err := c.Control(func(fd uintptr) {
+		sockoptErr = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_REUSEADDR, 1)
+	}); err != nil {
+		return err
+	}
+	return sockoptErr
 }
 
 func disableUDPBroadcastControl(_, _ string, c syscall.RawConn) error {
@@ -740,8 +828,8 @@ func (c *hostTCPConn) reset() {
 	_ = c.tcp.Close()
 }
 
-// sandboxTCPConn is a connection to the sandbox.
-type sandboxTCPConn struct {
+// outboundTCPConn is a connection to the sandbox.
+type outboundTCPConn struct {
 	*gonet.TCPConn
 	ctx          context.Context
 	ep           tcpip.Endpoint
@@ -750,7 +838,7 @@ type sandboxTCPConn struct {
 
 // Read implements net.Conn. Like Linux, netstack reports a reset only once. If Write
 // got the error, netstack returns EOF here, and Read returns an error instead.
-func (c sandboxTCPConn) Read(b []byte) (int, error) {
+func (c outboundTCPConn) Read(b []byte) (int, error) {
 	n, err := c.TCPConn.Read(b)
 	// After a FIN from the sandbox, a reset leads to StateClose.
 	if err == io.EOF && tcp.EndpointState(c.ep.State()) == tcp.StateError {
@@ -761,7 +849,7 @@ func (c sandboxTCPConn) Read(b []byte) (int, error) {
 
 // reset waits until the sandbox received the data that is already written, because
 // a reset discards the rest. It stops if there is no progress for drainTimeout.
-func (c sandboxTCPConn) reset() {
+func (c outboundTCPConn) reset() {
 	ticker := time.NewTicker(drainInterval)
 	defer ticker.Stop()
 	size, progress := 0, time.Now()

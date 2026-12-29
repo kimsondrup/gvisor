@@ -18,6 +18,9 @@
 // The sentry sends one message on a SOCK_SEQPACKET socket after each change. A
 // message always has the complete set of listeners, so netgofer only needs the
 // latest one.
+//
+// It also defines the hairpin addresses, which netgofer uses as the source of
+// connections from the pod to itself.
 package listeners
 
 import (
@@ -49,6 +52,14 @@ const (
 	flagIPv6
 
 	flagsMask = flagUDP | flagIPv4 | flagIPv6
+)
+
+// HairpinIPv4 and HairpinIPv6 have the hairpin addresses. The sandbox drops packets
+// that arrive from outside with one of its own addresses as the source, so netgofer
+// replaces these. The sandbox needs a route to them.
+var (
+	HairpinIPv4 = netip.MustParsePrefix("169.254.77.0/24")
+	HairpinIPv6 = netip.MustParsePrefix("fd69:254:77::/64")
 )
 
 // Listener is a port that the sandbox listens on.

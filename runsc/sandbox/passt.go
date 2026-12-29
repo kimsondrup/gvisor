@@ -505,7 +505,7 @@ func (s *Sandbox) setupPasstNetwork(conn *urpc.Client, pid int, spec *specs.Spec
 		log.Warningf("Ignoring --reproduce-nat and --reproduce-nftables in passt mode")
 	}
 
-	if err := s.startProxy(conf, spec, udsHost, pid, passtMTU); err != nil {
+	if err := s.startProxy(conf, spec, udsHost, nil /* listenersHost */, pid, passtMTU, nil /* addrs */); err != nil {
 		return fmt.Errorf("starting proxy: %w", err)
 	}
 	log.Debugf("Setting up passt network, config: %+v", args)

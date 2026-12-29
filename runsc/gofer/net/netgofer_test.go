@@ -314,6 +314,9 @@ func newTestClientStackWithOptions(t *testing.T, clientFD int, allowExternalLoop
 
 func startInProcessProxy(t *testing.T, n *Netgofer) *stack.Stack {
 	t.Helper()
+	if n.listenersFD == 0 {
+		n.listenersFD = -1
+	}
 	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
 		t.Fatalf("unix.Socketpair() failed: %v", err)
@@ -421,6 +424,7 @@ func TestRunProxyModeExitsWhenPeerClosedBeforeStart(t *testing.T) {
 	_ = unix.Close(fds[1])
 
 	n := &Netgofer{
+		listenersFD:    -1,
 		udsFD:          fds[0],
 		mtu:            DefaultMTU,
 		applyCaps:      false,
@@ -474,7 +478,7 @@ func TestRunProxyModeEndToEnd(t *testing.T) {
 		<-idleDone
 	}()
 
-	clientStack := startInProcessProxy(t, &Netgofer{dialContext: dialLoopback})
+	clientStack := startInProcessProxy(t, &Netgofer{listenersFD: -1, dialContext: dialLoopback})
 	verifyEchoRoundTrip(t, clientStack, targetAddr, wantReq, wantResp, serverErr)
 	verifyUDPEchoRoundTrip(t, clientStack, udpTargetAddr, wantUDPReq, wantUDPResp, udpServerErr)
 
@@ -515,6 +519,7 @@ func TestRunProxyModeAllowLoopback(t *testing.T) {
 		}()
 
 		clientStack := startInProcessProxy(t, &Netgofer{
+			listenersFD:   -1,
 			allowLoopback: false,
 			dialContext:   dialLoopback,
 		})
@@ -567,6 +572,7 @@ func TestRunProxyModeAllowLoopback(t *testing.T) {
 		udpTarget.Addr = loopbackDNSAddr
 
 		clientStack := startInProcessProxy(t, &Netgofer{
+			listenersFD:    -1,
 			allowLoopback:  true,
 			udpIdleTimeout: 100 * time.Millisecond,
 			dialContext:    dialLoopback,
@@ -582,6 +588,7 @@ func TestRunProxyModeWithSeccomp(t *testing.T) {
 		log.SetLevel(log.Info)
 		beforeSeccompChild()
 		n := &Netgofer{
+			listenersFD:    -1,
 			udsFD:          3,
 			mtu:            DefaultMTU,
 			applyCaps:      false,
@@ -1052,6 +1059,7 @@ func TestProxyLimitsConnections(t *testing.T) {
 	}()
 
 	clientStack := startInProcessProxy(t, &Netgofer{
+		listenersFD:    -1,
 		maxActiveConns: 2,
 		dialContext:    dialLoopback,
 	})
@@ -1157,6 +1165,7 @@ func TestProxyRejectsDisallowedDestinations(t *testing.T) {
 		return dialLoopback(ctx, network, addr)
 	}
 	clientStack := startInProcessProxy(t, &Netgofer{
+		listenersFD:  -1,
 		egressFilter: ef,
 		dialContext:  recordingDial,
 	})
@@ -1295,6 +1304,7 @@ func TestProxyLimitsUDPConnections(t *testing.T) {
 	}
 
 	clientStack := startInProcessProxy(t, &Netgofer{
+		listenersFD:    -1,
 		maxActiveConns: 2,
 		dialContext:    countingDial,
 	})
@@ -1382,6 +1392,7 @@ func TestProxyUDPIdleTimeout(t *testing.T) {
 
 	dialed := make(chan net.Conn, 1)
 	n := Netgofer{
+		listenersFD:    -1,
 		maxActiveConns: 1,
 		udpIdleTimeout: 150 * time.Millisecond,
 		dialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {

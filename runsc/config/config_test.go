@@ -589,6 +589,21 @@ func TestValidationFail(t *testing.T) {
 			error: "--platform=auto accepts only --platform_device_path={platform}={path}",
 		},
 		{
+			name:  "netgofer-inbound without netgofer",
+			flags: map[string]string{"netgofer-inbound": "listeners"},
+			error: "netgofer-inbound flag requires the netgofer flag",
+		},
+		{
+			name:  "netgofer-inbound-exclude-ports without inbound",
+			flags: map[string]string{"netgofer": "proxy", "netgofer-inbound-exclude-ports": "15008"},
+			error: "netgofer-inbound-exclude-ports flag requires the netgofer-inbound flag",
+		},
+		{
+			name:  "netgofer-inbound-exclude-ports invalid",
+			flags: map[string]string{"netgofer": "proxy", "netgofer-inbound": "listeners", "netgofer-inbound-exclude-ports": "15008,65536"},
+			error: `invalid port "65536" in netgofer-inbound-exclude-ports`,
+		},
+		{
 			name: "netgofer+network:none",
 			flags: map[string]string{
 				"netgofer": "proxy",

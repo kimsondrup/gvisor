@@ -25,6 +25,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -393,6 +394,96 @@ func TestCollectLinksAndRoutes_SingleInterface(t *testing.T) {
 
 	if !loopbackLinksEqual(args.LoopbackLinks, defaultLoopbackLinks()) {
 		t.Errorf("LoopbackLinks mismatch:\ngot  %+v\nwant %+v", args.LoopbackLinks, defaultLoopbackLinks())
+	}
+}
+
+// requireSetns skips the test if this process cannot return to its network
+// namespace, for example in the user namespace of a Bazel sandbox.
+func requireSetns(t *testing.T) {
+	t.Helper()
+	ns, err := os.Open("/proc/thread-self/ns/net")
+	if err != nil {
+		t.Fatalf("Open(): %v", err)
+	}
+	defer ns.Close()
+	if err := unix.Setns(int(ns.Fd()), unix.CLONE_NEWNET); err != nil {
+		t.Skipf("Setns() is not possible: %v", err)
+	}
+}
+
+// TestSetupNetworkInboundAddrs checks that netgofer gets the addresses that the
+// sandbox has on the link to netgofer, and no others.
+func TestSetupNetworkInboundAddrs(t *testing.T) {
+	requireRoot(t)
+	requireSetns(t)
+	setupTestNamespace(t)
+	setupLoopback(t)
+	for _, tc := range []struct{ name, addr string }{
+		{"lo", "192.0.2.9/32"},
+		{"eth0", "192.0.2.1/24"},
+		{"eth0", "192.0.2.2/24"},
+		{"eth0", "2001:db8:1::1/64"},
+	} {
+		link, err := netlink.LinkByName(tc.name)
+		if err != nil {
+			link = createVethPair(t, tc.name)
+			if err := netlink.LinkSetUp(link); err != nil {
+				t.Fatalf("LinkSetUp(%s): %v", tc.name, err)
+			}
+		}
+		addr := &netlink.Addr{IPNet: prefixIPNet(netip.MustParsePrefix(tc.addr)), Flags: unix.IFA_F_NODAD}
+		if err := netlink.AddrAdd(link, addr); err != nil {
+			if addr.IP.To4() == nil {
+				t.Skipf("IPv6 is not available: %v", err)
+			}
+			t.Fatalf("AddrAdd(%s, %s): %v", tc.name, tc.addr, err)
+		}
+	}
+	// This is not a subtest, because the network namespace belongs to this thread.
+	for _, disableIPv6 := range []bool{false, true} {
+		argsFile := filepath.Join(t.TempDir(), "args")
+		t.Setenv(childRoleEnv, roleNetgoferArgs)
+		t.Setenv(childArgsFileEnv, argsFile)
+		var want []string
+		cli := startFakeURPCServer(t, func(args *sentryapi.CreateLinksAndRoutesArgs) error {
+			// Child processes would inherit these.
+			for _, f := range args.FilePayload.Files {
+				_ = f.Close()
+			}
+			for _, link := range args.FDBasedLinks {
+				if link.IsProxy {
+					for _, a := range link.Addresses {
+						want = append(want, a.Addr().String())
+					}
+				}
+			}
+			return nil
+		})
+		s := &Sandbox{ID: "test-inbound-addrs"}
+		t.Cleanup(func() { s.stopNetgofer() })
+		conf := &config.Config{
+			Network:            config.NetworkSandbox,
+			NumNetworkChannels: 1,
+			Netgofer:           config.NetgoferModeProxy,
+			NetgoferInbound:    config.NetgoferInboundListeners,
+		}
+		if _, err := s.setupNetwork(cli, unix.Gettid(), nil, conf, disableIPv6, false); err != nil {
+			t.Fatalf("setupNetwork(): %v", err)
+		}
+		s.netgoferMu.Lock()
+		stopped := s.netgoferStopped
+		s.netgoferMu.Unlock()
+		<-stopped
+		args, err := os.ReadFile(argsFile)
+		if err != nil {
+			t.Fatalf("ReadFile(): %v", err)
+		}
+		if !slices.Contains(want, "192.0.2.2") || slices.Contains(want, "2001:db8:1::1") == disableIPv6 {
+			t.Errorf("the sandbox got the addresses %v with disableIPv6=%t", want, disableIPv6)
+		}
+		if arg := "--inbound-addrs=" + strings.Join(want, ","); !slices.Contains(strings.Split(string(args), "\n"), arg) {
+			t.Errorf("netgofer got the arguments %q, want %s", args, arg)
+		}
 	}
 }
 

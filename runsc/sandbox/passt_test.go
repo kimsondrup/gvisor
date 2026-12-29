@@ -47,6 +47,9 @@ const (
 	// init.
 	childRoleEnv = "SANDBOX_TEST_CHILD_ROLE"
 
+	// childArgsFileEnv is the path of the file for roleNetgoferArgs.
+	childArgsFileEnv = "SANDBOX_TEST_CHILD_ARGS_FILE"
+
 	// childPIDFileEnv is the path of the file where the fake passt writes the
 	// PID of its daemon.
 	childPIDFileEnv = "SANDBOX_TEST_CHILD_PID_FILE"
@@ -77,6 +80,7 @@ const (
 	rolePasstVersion = "passt-version" // Prints childVersionEnv for --version.
 	roleDaemon       = "daemon"        // The daemon that passt-daemon starts.
 	roleNetgofer     = "netgofer"
+	roleNetgoferArgs = "netgofer-args" // Writes its arguments to childArgsFileEnv.
 
 	// fakePasstVersionHang, as childVersionEnv, makes passt-version hang.
 	fakePasstVersionHang = "hang"
@@ -140,6 +144,11 @@ func runChild(role string) {
 	switch role {
 	case roleNetgofer:
 		runFakeNetgofer()
+	case roleNetgoferArgs:
+		if err := os.WriteFile(os.Getenv(childArgsFileEnv), []byte(strings.Join(os.Args, "\n")), 0600); err != nil {
+			childFatalf("writing the arguments: %v", err)
+		}
+		os.Exit(0)
 	case roleDaemon:
 		runFakePasstDaemon()
 	}

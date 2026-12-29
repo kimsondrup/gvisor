@@ -96,7 +96,7 @@ type knownFailure struct {
 }
 
 const (
-	noResets    = "netgofer ends the connection normally after a reset"
+	lateReset   = "netgofer sees a reset only after a while if the application and the client send nothing"
 	otherPort   = "by design: netgofer opens a connection of its own, which has another port"
 	noICMPError = "netgofer does not forward ICMP errors"
 	stalls      = "large transfers through netgofer can stall for several seconds"
@@ -109,10 +109,8 @@ const (
 	otherError  = "netgofer refuses a connection if its own connection fails for any reason"
 	noTimeout   = "TCP_USER_TIMEOUT only has an effect on the connection to netgofer"
 	noICMPv6    = "netstack ignores the ICMPv6 error for an unreachable address"
-	samePeer    = "netstack cannot connect two UDP sockets to the same peer"
 	lostAtExit  = "the sandbox ends with the application, and data that is not sent yet is lost"
 	noWakeup    = "netstack does not wake up an application that only waits for POLLRDHUP"
-	connectLoss = "netstack loses datagrams while a UDP socket connects again"
 )
 
 // knownFailures are the cases that gVisor does not pass yet. All of them pass on
@@ -123,10 +121,6 @@ const (
 //
 // TODO(gvisor.dev/issue/13337): Fix the ones that are only in netgofer.
 var knownFailures = []knownFailure{
-	{env: "netstack", role: "client", name: "udp/two sockets with the same peer", client: "socket 2: address already in use", reason: samePeer},
-	{env: "netgofer", role: "client", name: "udp/two sockets with the same peer", client: "socket 2: address already in use", reason: samePeer},
-	{env: "netstack", role: "client", name: "udp/receive while connecting again", client: "an answer is lost", random: true, reason: connectLoss},
-	{env: "netgofer", role: "client", name: "udp/receive while connecting again", server: "read: timeout", client: "an answer is lost", random: true, reason: connectLoss},
 	{env: "netstack", role: "client", name: "tcp/wait for the end", client: "poll did not return, now it has IN OUT RDHUP", reason: noWakeup},
 	{env: "netgofer", role: "client", name: "tcp/wait for the end", client: "poll did not return, now it has IN OUT RDHUP", reason: noWakeup},
 	{env: "netstack", role: "client", name: "tcp/client exits after sending", server: "data is missing", random: true, reason: lostAtExit},
@@ -137,14 +131,7 @@ var knownFailures = []knownFailure{
 	{env: "netgofer", role: "client", name: "tcp/host unreachable", client: "connection refused", reason: otherError},
 	{env: "netgofer", role: "client", name: "tcp/no such host", client: "connection refused", reason: otherError},
 	{env: "netgofer", role: "client", name: "tcp/server vanishes", client: "0 bytes, then timeout", reason: noTimeout},
-	{env: "netgofer", role: "client", name: "tcp/client resets after half close", server: "all 0 bytes, then EOF, then poll did not return, now it has IN OUT RDHUP", reason: noResets},
-	{env: "netgofer", role: "client", name: "tcp/server resets", client: "IN OUT RDHUP, then all 0 bytes, then EOF", reason: noResets},
-	{env: "netgofer", role: "client", name: "tcp/client resets", server: "all 0 bytes, then EOF", reason: noResets},
-	{env: "netgofer", role: "client", name: "tcp/listener closes", client: "all 0 bytes, then EOF", reason: noResets},
-	{env: "netgofer", role: "client", name: "tcp/server closes with unread data", client: "all 0 bytes, then EOF", reason: noResets},
-	{env: "netgofer", role: "client", name: "tcp/server resets after data", client: "all 1000 bytes, then EOF", reason: noResets},
-	{env: "netgofer", role: "client", name: "tcp/server resets after the client half closed", client: "all 0 bytes, then EOF", reason: noResets},
-	{env: "netgofer", role: "client", name: "tcp/client resets before accept", server: "all 0 bytes, then EOF", reason: noResets},
+	{env: "netgofer", role: "client", name: "tcp/client resets after half close", server: "all 0 bytes, then EOF, then poll did not return, now it has IN OUT RDHUP", reason: lateReset},
 	{env: "netgofer", role: "client", name: "tcp/addresses", client: "the address of the peer, the server sees another port", reason: otherPort},
 	{env: "netgofer", role: "client", name: "udp/addresses", client: "the server sees another port", reason: otherPort},
 	{env: "netgofer", role: "client", name: "udp/two servers", server: "different client ports", reason: otherPort},

@@ -19,6 +19,7 @@
 #include <sched.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
@@ -54,8 +55,10 @@
 #include "absl/time/time.h"
 #include "test/syscalls/linux/ip_socket_test_util.h"
 #include "test/syscalls/linux/unix_domain_socket_test_util.h"
+#include "test/util/cleanup.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/posix_error.h"
+#include "test/util/save_util.h"
 #include "test/util/socket_util.h"
 #include "test/util/test_util.h"
 #include "test/util/thread_util.h"
@@ -780,6 +783,103 @@ TEST_P(UdpSocketTest, Disconnect) {
                 SyscallSucceeds());
     EXPECT_EQ(addrlen, addrlen_);
     EXPECT_EQ(*Port(&addr), *Port(&any_storage));
+  }
+}
+
+// Two sockets share a port and connect to the same peer. One of them gets all
+// datagrams of the peer. When the first one is closed, the second one gets them
+// and still has the port.
+TEST_P(UdpSocketTest, ConnectToSamePeerAsOtherSocket) {
+  // `bind_` is the peer.
+  ASSERT_NO_ERRNO(BindLoopback());
+  FileDescriptor other =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(GetParam(), SOCK_DGRAM, IPPROTO_UDP));
+  for (int fd : {other.get(), sock_.get()}) {
+    ASSERT_THAT(setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &kSockOptOn,
+                           sizeof(kSockOptOn)),
+                SyscallSucceeds());
+  }
+
+  // Bind both sockets to the same address and port.
+  struct sockaddr_storage addr_storage = InetLoopbackAddr();
+  struct sockaddr* addr = AsSockAddr(&addr_storage);
+  ASSERT_NO_ERRNO(BindSocket(other.get(), addr));
+  ASSERT_THAT(bind(sock_.get(), addr, addrlen_), SyscallSucceeds());
+
+  // Connect both sockets to the peer.
+  ASSERT_THAT(connect(other.get(), bind_addr_, addrlen_), SyscallSucceeds());
+  ASSERT_THAT(connect(sock_.get(), bind_addr_, addrlen_), SyscallSucceeds());
+
+  // Send datagrams one at a time, and count how many each socket gets.
+  int other_count = 0, sock_count = 0;
+  for (int i = 0; i < 10; ++i) {
+    ASSERT_THAT(sendto(bind_.get(), &i, sizeof(i), 0, addr, addrlen_),
+                SyscallSucceedsWithValue(sizeof(i)));
+    struct pollfd pfds[] = {{other.get(), POLLIN, 0}, {sock_.get(), POLLIN, 0}};
+    ASSERT_THAT(RetryEINTR(poll)(pfds, 2, 1000 /* timeout in ms */),
+                SyscallSucceedsWithValue(1));
+    int fd = pfds[0].revents != 0 ? other.get() : sock_.get();
+    int received = -1;
+    ASSERT_THAT(recv(fd, &received, sizeof(received), MSG_DONTWAIT),
+                SyscallSucceedsWithValue(sizeof(received)));
+    EXPECT_EQ(received, i);
+    ++(fd == sock_.get() ? sock_count : other_count);
+  }
+  EXPECT_EQ(std::max(other_count, sock_count), 10);
+
+  // Close the first socket, so that only `sock_` can get the datagrams.
+  other.reset();
+
+  char sent = 'A';
+  ASSERT_THAT(sendto(bind_.get(), &sent, sizeof(sent), 0, addr, addrlen_),
+              SyscallSucceedsWithValue(sizeof(sent)));
+  char received = 0;
+  EXPECT_THAT(RecvTimeout(sock_.get(), &received, sizeof(received),
+                          1 /* timeout in seconds */),
+              IsPosixErrorOkAndHolds(sizeof(received)));
+  EXPECT_EQ(received, sent);
+
+  // Without SO_REUSEPORT, no other socket can take the port.
+  FileDescriptor third =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(GetParam(), SOCK_DGRAM, IPPROTO_UDP));
+  EXPECT_THAT(bind(third.get(), addr, addrlen_),
+              SyscallFailsWithErrno(EADDRINUSE));
+}
+
+// A socket gets all datagrams of its peer while it connects to that peer again.
+TEST_P(UdpSocketTest, ReceiveWhileReconnecting) {
+  const DisableSave ds;  // Too many syscalls.
+
+  // Connect `sock_` to `bind_`, which is the peer.
+  ASSERT_NO_ERRNO(BindLoopback());
+  struct sockaddr_storage addr_storage = InetLoopbackAddr();
+  struct sockaddr* addr = AsSockAddr(&addr_storage);
+  ASSERT_NO_ERRNO(BindSocket(sock_.get(), addr));
+  ASSERT_THAT(connect(sock_.get(), bind_addr_, addrlen_), SyscallSucceeds());
+
+  // TSan reports connect() and recv() on the same FD in two threads as a race.
+  FileDescriptor reconnect_fd = ASSERT_NO_ERRNO_AND_VALUE(sock_.Dup());
+
+  // Connect to the same peer again and again in another thread.
+  std::atomic<bool> done = false;
+  ScopedThread reconnect([&] {
+    while (!done) {
+      ASSERT_THAT(connect(reconnect_fd.get(), bind_addr_, addrlen_),
+                  SyscallSucceeds());
+    }
+  });
+  // Stop the thread before it is joined, also if an assertion below fails.
+  auto stop = Cleanup([&] { done = true; });
+
+  // Send one datagram at a time, so that none is lost because of a full buffer.
+  for (int i = 0; i < 3000; ++i) {
+    ASSERT_THAT(sendto(bind_.get(), &i, sizeof(i), 0, addr, addrlen_),
+                SyscallSucceedsWithValue(sizeof(i)));
+    int received = -1;
+    ASSERT_THAT(RecvTimeout(sock_.get(), reinterpret_cast<char*>(&received),
+                            sizeof(received), 1 /* timeout in seconds */),
+                IsPosixErrorOkAndHolds(sizeof(received)));
+    ASSERT_EQ(received, i);
   }
 }
 

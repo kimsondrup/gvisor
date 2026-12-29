@@ -223,6 +223,7 @@ go_library(
         "iptables_mutex.go",
         "iptables_targets.go",
         "iptables_types.go",
+        "listeners.go",
         "multi_port_endpoint_mutex.go",
         "nat.go",
         "neighbor_cache.go",
@@ -287,6 +288,7 @@ go_test(
     size = "small",
     srcs = [
         "addressable_endpoint_state_test.go",
+        "listeners_test.go",
         "ndp_restore_test.go",
         "ndp_test.go",
         "nud_test.go",
@@ -315,6 +317,7 @@ go_test(
         "//pkg/tcpip/prependable",
         "//pkg/tcpip/testutil",
         "//pkg/tcpip/transport/icmp",
+        "//pkg/tcpip/transport/tcp",
         "//pkg/tcpip/transport/udp",
         "//pkg/waiter",
         "@com_github_google_go_cmp//cmp:go_default_library",

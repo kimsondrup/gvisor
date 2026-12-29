@@ -440,7 +440,9 @@ type Endpoint struct {
 	// +checklocks:mu
 	isPortReserved bool
 
-	isRegistered      bool
+	isRegistered bool
+	// +checklocks:mu
+	listener          stack.EndpointListener
 	boundNICID        tcpip.NICID
 	route             *stack.Route `state:"nosave"`
 	ipv4TTL           uint8
@@ -815,6 +817,9 @@ func (e *Endpoint) TryLock() bool {
 // +checklocks:e.mu
 func (e *Endpoint) setEndpointState(state EndpointState) {
 	oldstate := EndpointState(e.state.Swap(uint32(state)))
+	if oldstate == StateListen || state == StateListen {
+		e.updateListener()
+	}
 	switch state {
 	case StateEstablished:
 		e.stack.Stats().TCP.CurrentEstablished.Increment()
@@ -2210,6 +2215,15 @@ func (e *Endpoint) SetSockOpt(opt tcpip.SettableSocketOption) tcpip.Error {
 	return nil
 }
 
+// SendQueueSize returns the number of bytes in the send buffer that the peer did
+// not acknowledge, including those that were not sent yet.
+func (e *Endpoint) SendQueueSize() int {
+	e.sndQueueInfo.sndQueueMu.Lock()
+	defer e.sndQueueInfo.sndQueueMu.Unlock()
+	// SndBufUsed is negative after the peer acknowledged a FIN.
+	return max(0, e.sndQueueInfo.SndBufUsed)
+}
+
 // readyReceiveSize returns the number of bytes ready to be received.
 //
 // +checklocksexclude:e.segmentQueue.mu
@@ -2816,6 +2830,7 @@ func (e *Endpoint) shutdownLocked(flags tcpip.ShutdownFlags) tcpip.Error {
 			e.rcvQueueMu.Lock()
 			e.RcvClosed = true
 			e.rcvQueueMu.Unlock()
+			e.updateListener()
 			e.closePendingAcceptableConnectionsLocked()
 			// Notify waiters that the endpoint is shutdown.
 			e.waiterQueue.Notify(waiter.ReadableEvents | waiter.WritableEvents | waiter.EventHUp | waiter.EventErr)
@@ -2868,6 +2883,7 @@ func (e *Endpoint) listen(backlog int) tcpip.Error {
 		e.rcvQueueMu.Lock()
 		e.RcvClosed = false
 		e.rcvQueueMu.Unlock()
+		e.updateListener()
 
 		return nil
 	}
@@ -2899,6 +2915,7 @@ func (e *Endpoint) listen(backlog int) tcpip.Error {
 	}
 
 	e.isRegistered = true
+	e.updateListener()
 
 	// The queue may be non-zero when we're restoring the endpoint, and it
 	// may be pre-populated with some previously accepted (but not Accepted)
@@ -2917,6 +2934,22 @@ func (e *Endpoint) listen(backlog int) tcpip.Error {
 	e.listenCtx = newListenContext(e.stack, e.protocol, rcvWnd, e.ops.GetV6Only(), e.NetProto)
 
 	return nil
+}
+
+// updateListener makes the stack's listeners match the current state of e. It must
+// be called after each change of the state, isRegistered or RcvClosed of a
+// listening endpoint.
+//
+// +checklocks:e.mu
+func (e *Endpoint) updateListener() {
+	e.rcvQueueMu.Lock()
+	rcvClosed := e.RcvClosed
+	e.rcvQueueMu.Unlock()
+	var l stack.Listener
+	if e.EndpointState() == StateListen && e.isRegistered && !rcvClosed {
+		l = stack.NewListener(ProtocolNumber, e.effectiveNetProtos, e.boundBindToDevice, e.TransportEndpointInfo.ID.Local)
+	}
+	e.listener.Update(e.stack, l)
 }
 
 // Accept returns a new endpoint if a peer has established a connection

@@ -117,7 +117,7 @@ func TestSpliceAndCloseWrite(t *testing.T) {
 
 		done := make(chan struct{})
 		go func() {
-			splice(proxyClient, proxyServer)
+			splice(proxyClient, proxyServer, time.Second)
 			close(done)
 		}()
 
@@ -147,7 +147,7 @@ func TestSpliceAndCloseWrite(t *testing.T) {
 		proxyServer, _ := newHalfClosePipePair()
 		proxyClient.readErr = errors.New("simulated transport error")
 
-		splice(proxyClient, proxyServer)
+		splice(proxyClient, proxyServer, time.Second)
 		if !proxyClient.closed || !proxyServer.closed {
 			t.Errorf("proxyClient.closed=%v, proxyServer.closed=%v; want both true", proxyClient.closed, proxyServer.closed)
 		}
@@ -702,6 +702,8 @@ func TestRunProxyModeWithSeccomp(t *testing.T) {
 	verifyUDPEchoRoundTrip(t, clientStack, udpTargetAddr4, wantUDPReq, wantUDPResp, udpServerErr)
 	verifyUDPEchoRoundTripProto(t, clientStack, udpTargetAddr6, ipv6.ProtocolNumber, wantUDPReq6, wantUDPResp6, udpServerErr6)
 
+	verifyClientReset(t, clientStack)
+
 	destroyClientStack()
 	closeClientFD()
 	cmdWaited = true
@@ -709,6 +711,325 @@ func TestRunProxyModeWithSeccomp(t *testing.T) {
 		<-readerDone
 		t.Fatalf("seccomp child process failed: %v\noutput:\n%s", err, getChildOutput())
 	}
+}
+
+// connectThroughProxy returns both ends of a connection from the sandbox to a server
+// on the host. Both have a small receive buffer, so that data waits in netgofer.
+func connectThroughProxy(t *testing.T, n *Netgofer) (client *gonet.TCPConn, server *net.TCPConn) {
+	t.Helper()
+	l, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatalf("net.ListenTCP() failed: %v", err)
+	}
+	defer l.Close()
+	rc, err := l.SyscallConn()
+	if err != nil {
+		t.Fatalf("SyscallConn() failed: %v", err)
+	}
+	if err := rc.Control(func(fd uintptr) { err = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_RCVBUF, 64<<10) }); err != nil {
+		t.Fatalf("setsockopt(SO_RCVBUF) failed: %v", err)
+	}
+	if n.dialContext == nil {
+		n.dialContext = dialLoopback
+	}
+	clientStack := startInProcessProxy(t, n)
+	size := tcpip.TCPReceiveBufferSizeRangeOption{Min: 4 << 10, Default: 64 << 10, Max: 64 << 10}
+	if err := clientStack.SetTransportProtocolOption(tcp.ProtocolNumber, &size); err != nil {
+		t.Fatalf("SetTransportProtocolOption(%+v) failed: %v", size, err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	port := uint16(l.Addr().(*net.TCPAddr).Port)
+	client, err = gonet.DialContextTCP(ctx, clientStack, tcpip.FullAddress{NIC: 1, Addr: testServerAddr4, Port: port}, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("gonet.DialContextTCP() failed: %v", err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	server, err = l.AcceptTCP()
+	if err != nil {
+		t.Fatalf("AcceptTCP() failed: %v", err)
+	}
+	t.Cleanup(func() { _ = server.Close() })
+	deadline := time.Now().Add(20 * time.Second)
+	_ = client.SetDeadline(deadline)
+	_ = server.SetDeadline(deadline)
+	return client, server
+}
+
+// sendToProxy writes data and waits until netgofer received it.
+func sendToProxy(t *testing.T, c *net.TCPConn, data []byte) {
+	t.Helper()
+	if _, err := c.Write(data); err != nil {
+		t.Fatalf("server.Write() failed: %v", err)
+	}
+	rc, err := c.SyscallConn()
+	if err != nil {
+		t.Fatalf("SyscallConn() failed: %v", err)
+	}
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(time.Millisecond) {
+		unacked := 0
+		if err := rc.Control(func(fd uintptr) { unacked, err = unix.IoctlGetInt(int(fd), unix.SIOCOUTQ) }); err != nil {
+			t.Fatalf("Control() failed: %v", err)
+		}
+		if err != nil {
+			t.Fatalf("ioctl(SIOCOUTQ) failed: %v", err)
+		}
+		if unacked == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("netgofer did not receive %d bytes", unacked)
+		}
+	}
+}
+
+// waitForCloseWrite waits until netgofer closed c for writing.
+func waitForCloseWrite(t *testing.T, c *net.TCPConn) {
+	t.Helper()
+	rc, err := c.SyscallConn()
+	if err != nil {
+		t.Fatalf("SyscallConn() failed: %v", err)
+	}
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(time.Millisecond) {
+		var info *unix.TCPInfo
+		if err := rc.Control(func(fd uintptr) { info, err = unix.GetsockoptTCPInfo(int(fd), unix.IPPROTO_TCP, unix.TCP_INFO) }); err != nil {
+			t.Fatalf("Control() failed: %v", err)
+		}
+		if err != nil {
+			t.Fatalf("getsockopt(TCP_INFO) failed: %v", err)
+		}
+		if info.State != unix.BPF_TCP_ESTABLISHED {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("netgofer did not close the connection for writing")
+		}
+	}
+}
+
+// verifyClientReset checks that the server sees a reset of the sandbox.
+func verifyClientReset(t *testing.T, clientStack *stack.Stack) {
+	t.Helper()
+	l, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatalf("net.ListenTCP() failed: %v", err)
+	}
+	defer l.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	client, err := gonet.DialContextTCP(ctx, clientStack, tcpip.FullAddress{NIC: 1, Addr: testServerAddr4, Port: uint16(l.Addr().(*net.TCPAddr).Port)}, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("gonet.DialContextTCP() failed: %v", err)
+	}
+	defer client.Close()
+	server, err := l.AcceptTCP()
+	if err != nil {
+		t.Fatalf("AcceptTCP() failed: %v", err)
+	}
+	defer server.Close()
+	_ = server.SetDeadline(time.Now().Add(5 * time.Second))
+	sendToProxy(t, server, []byte("x"))
+	// Closing a connection with unread data resets it.
+	time.Sleep(100 * time.Millisecond)
+	_ = client.Close()
+	if _, err := server.Read(make([]byte, 1)); !errors.Is(err, unix.ECONNRESET) {
+		t.Errorf("server.Read() = %v, want %v", err, unix.ECONNRESET)
+	}
+}
+
+func resetConn(t *testing.T, c *net.TCPConn) {
+	t.Helper()
+	if err := c.SetLinger(0); err != nil {
+		t.Fatalf("SetLinger(0) failed: %v", err)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatalf("Close() failed: %v", err)
+	}
+}
+
+// An application must not take a reset for the normal end of the data.
+func TestProxyReset(t *testing.T) {
+	answer := bytes.Repeat([]byte("0123456789abcdef"), 32<<10)
+	// send sends data until the connection ends, and then sends the error to the
+	// channel.
+	send := func(c net.Conn) <-chan error {
+		done := make(chan error, 1)
+		go func() {
+			for b := make([]byte, 16<<10); ; {
+				if _, err := c.Write(b); err != nil {
+					done <- err
+					return
+				}
+			}
+		}()
+		return done
+	}
+	isReset := func(err error) bool {
+		return err != nil && strings.Contains(err.Error(), "connection reset by peer")
+	}
+	// wantAnswer checks what the application reads, after the end of the host
+	// connection had time to arrive in netgofer. A reset is reported only once. If the
+	// application also sends data, sent can get it.
+	wantAnswer := func(t *testing.T, client *gonet.TCPConn, sent <-chan error, want []byte, wantReset bool) {
+		t.Helper()
+		time.Sleep(100 * time.Millisecond)
+		got, err := io.ReadAll(client)
+		if !bytes.Equal(got, want) {
+			t.Errorf("client received %d bytes, want %d", len(got), len(want))
+		}
+		if err != nil && !isReset(err) {
+			t.Errorf("client.Read() after the data failed: %v", err)
+		}
+		var sendErr error
+		if sent != nil {
+			sendErr = <-sent
+		}
+		if got := isReset(err) || isReset(sendErr); got != wantReset {
+			t.Errorf("after the data: client.Read() = %v, client.Write() = %v, want reset: %t", err, sendErr, wantReset)
+		}
+	}
+
+	t.Run("server", func(t *testing.T) {
+		client, server := connectThroughProxy(t, &Netgofer{})
+		resetConn(t, server)
+		wantAnswer(t, client, nil, nil, true)
+	})
+	t.Run("server_after_client_half_close", func(t *testing.T) {
+		client, server := connectThroughProxy(t, &Netgofer{})
+		if err := client.CloseWrite(); err != nil {
+			t.Fatalf("client.CloseWrite() failed: %v", err)
+		}
+		if _, err := io.ReadAll(server); err != nil {
+			t.Fatalf("server.Read() failed: %v", err)
+		}
+		resetConn(t, server)
+		wantAnswer(t, client, nil, nil, true)
+	})
+	t.Run("server_after_data", func(t *testing.T) {
+		client, server := connectThroughProxy(t, &Netgofer{})
+		sendToProxy(t, server, answer)
+		resetConn(t, server)
+		wantAnswer(t, client, nil, answer, true)
+	})
+	// The error of the reset can go to the copy that sends the upload.
+	t.Run("server_during_upload", func(t *testing.T) {
+		for range 10 {
+			client, server := connectThroughProxy(t, &Netgofer{})
+			sent := send(client)
+			sendToProxy(t, server, answer)
+			resetConn(t, server)
+			wantAnswer(t, client, sent, answer, true)
+		}
+	})
+	// Linux returns EOF if the FIN came before the reset.
+	t.Run("server_after_close_during_upload", func(t *testing.T) {
+		for range 10 {
+			client, server := connectThroughProxy(t, &Netgofer{})
+			sent := send(client)
+			sendToProxy(t, server, answer)
+			if err := server.CloseWrite(); err != nil {
+				t.Fatalf("server.CloseWrite() failed: %v", err)
+			}
+			resetConn(t, server)
+			wantAnswer(t, client, sent, answer, false)
+		}
+	})
+	t.Run("client_writes_after_server_close", func(t *testing.T) {
+		client, server := connectThroughProxy(t, &Netgofer{})
+		_ = server.Close()
+		wantAnswer(t, client, nil, nil, false)
+		_ = client.SetDeadline(time.Now().Add(3 * time.Second))
+		for {
+			if _, err := client.Write([]byte("x")); err != nil {
+				var netErr net.Error
+				if errors.As(err, &netErr) && netErr.Timeout() {
+					t.Errorf("client.Write() did not fail after the server closed the connection")
+				}
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	})
+	// Both sides only send, so both copies wait in a write when one side ends.
+	wantResetInTime := func(t *testing.T, sent <-chan error) {
+		t.Helper()
+		select {
+		case err := <-sent:
+			if !isReset(err) {
+				t.Errorf("Write() = %v, want a reset", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Errorf("Write() did not return after the other side reset the connection")
+		}
+	}
+	t.Run("server_while_both_send", func(t *testing.T) {
+		client, server := connectThroughProxy(t, &Netgofer{drainTimeout: 200 * time.Millisecond})
+		sent, serverSent := send(client), send(server)
+		time.Sleep(500 * time.Millisecond)
+		resetConn(t, server)
+		<-serverSent
+		wantResetInTime(t, sent)
+	})
+	t.Run("client_while_both_send", func(t *testing.T) {
+		client, server := connectThroughProxy(t, &Netgofer{drainTimeout: 200 * time.Millisecond})
+		clientSent, sent := send(client), send(server)
+		time.Sleep(500 * time.Millisecond)
+		_ = client.Close()
+		<-clientSent
+		wantResetInTime(t, sent)
+	})
+	// The server gets the complete upload, although the application is gone when the
+	// server answers.
+	t.Run("client_closes_after_upload", func(t *testing.T) {
+		// More than the server can receive without reading, but the rest fits in the
+		// send buffer of netgofer's socket.
+		upload := answer[:200<<10]
+		hostConn := make(chan *net.TCPConn, 1)
+		client, server := connectThroughProxy(t, &Netgofer{dialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			c, err := dialLoopback(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			hostConn <- c.(*net.TCPConn)
+			return c, c.(*net.TCPConn).SetWriteBuffer(len(upload))
+		}})
+		if _, err := client.Write(upload); err != nil {
+			t.Fatalf("client.Write() failed: %v", err)
+		}
+		_ = client.Close()
+		// Until netgofer has the whole upload, a reset can discard the rest, as on Linux.
+		waitForCloseWrite(t, <-hostConn)
+		// The first message makes the sandbox reset the connection, and netgofer
+		// notices that with the second one.
+		for range 2 {
+			time.Sleep(100 * time.Millisecond)
+			if _, err := server.Write([]byte("x")); err != nil {
+				t.Fatalf("server.Write() failed: %v", err)
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+		if got, err := io.ReadAll(server); err != nil || !bytes.Equal(got, upload) {
+			t.Errorf("server received %d bytes, %v; want %d bytes", len(got), err, len(upload))
+		}
+	})
+	t.Run("client", func(t *testing.T) {
+		verifyClientReset(t, startInProcessProxy(t, &Netgofer{dialContext: dialLoopback}))
+	})
+	// The error of the reset can go to the copy that sends the download.
+	t.Run("client_during_download", func(t *testing.T) {
+		for range 20 {
+			client, server := connectThroughProxy(t, &Netgofer{})
+			sent := send(server)
+			if _, err := client.Read(make([]byte, 1)); err != nil {
+				t.Fatalf("client.Read() failed: %v", err)
+			}
+			_ = client.Close()
+			_, err := server.Read(make([]byte, 1))
+			if sendErr := <-sent; !isReset(err) && !isReset(sendErr) {
+				t.Fatalf("server.Read() = %v, server.Write() = %v, want a reset", err, sendErr)
+			}
+		}
+	})
 }
 
 func TestProxyLimitsConnections(t *testing.T) {

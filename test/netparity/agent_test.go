@@ -45,6 +45,10 @@ type request struct {
 	Exit bool
 	// Counters asks only for the counters in the response.
 	Counters bool
+	// WaitPorts asks the agent only to wait until its network namespace has a server
+	// for each of these ports. Network is "tcp" or "udp".
+	WaitPorts []uint16
+	Network   string
 }
 
 // counters are from the network stack of an agent.
@@ -113,6 +117,47 @@ func readCounters() (counters, error) {
 	return c, nil
 }
 
+// hasServer returns true if a socket in the network namespace of the agent accepts
+// clients on port.
+func hasServer(network string, port uint16) (bool, error) {
+	// The states are TCP_LISTEN, and that of a UDP socket that is not connected.
+	state := map[string]string{"tcp": "0A", "udp": "07"}[network]
+	for _, file := range []string{network, network + "6"} {
+		b, err := os.ReadFile("/proc/net/" + file)
+		if err != nil {
+			return false, err
+		}
+		for _, line := range strings.Split(string(b), "\n") {
+			f := strings.Fields(line)
+			if len(f) > 3 && strings.HasSuffix(f[1], fmt.Sprintf(":%04X", port)) && f[3] == state {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+// waitForServers waits until there is a server for each port.
+func waitForServers(network string, ports []uint16) error {
+	deadline := time.Now().Add(caseTimeout)
+	for _, port := range ports {
+		for {
+			ok, err := hasServer(network, port)
+			if err != nil {
+				return err
+			}
+			if ok {
+				break
+			}
+			if time.Now().After(deadline) {
+				return fmt.Errorf("no server on %s port %d", network, port)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	return nil
+}
+
 // response is what an agent sends back.
 type response struct {
 	ID int
@@ -152,6 +197,16 @@ func runAgent() error {
 				return err
 			}
 			if err := out.Encode(response{ID: req.ID, Counters: c}); err != nil {
+				return err
+			}
+			continue
+		}
+		if len(req.WaitPorts) > 0 {
+			r := response{ID: req.ID, Ready: true}
+			if err := waitForServers(req.Network, req.WaitPorts); err != nil {
+				r = response{ID: req.ID, Result: err.Error()}
+			}
+			if err := out.Encode(r); err != nil {
 				return err
 			}
 			continue

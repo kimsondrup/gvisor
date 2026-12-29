@@ -64,8 +64,11 @@ type environment struct {
 	netns bool
 	// runscFlags is nil if the application runs on Linux.
 	runscFlags []string
-	// noServer is true if clients cannot reach a server in this environment.
-	noServer bool
+	// slowListen is true if clients can reach a server only a moment after it
+	// listens, when netgofer has a socket for it on the host.
+	slowListen bool
+	// noUDPServer is true if clients cannot reach a UDP server in this environment.
+	noUDPServer bool
 }
 
 // The command iptables needs --net-raw.
@@ -73,7 +76,7 @@ var environments = []environment{
 	{name: "host"},
 	{name: "netns", netns: true},
 	{name: "netstack", netns: true, runscFlags: []string{"--network=sandbox", "--net-raw"}},
-	{name: "netgofer", netns: true, runscFlags: []string{"--network=sandbox", "--net-raw", "--netgofer=proxy"}, noServer: true},
+	{name: "netgofer", netns: true, runscFlags: []string{"--network=sandbox", "--net-raw", "--netgofer=proxy", "--netgofer-inbound=listeners"}, slowListen: true, noUDPServer: true},
 }
 
 // knownFailure is a case that is allowed to fail until gVisor behaves like Linux.
@@ -101,12 +104,12 @@ const (
 	noICMPError = "netgofer does not forward ICMP errors"
 	stalls      = "large transfers through netgofer can stall for several seconds"
 	refused     = "netgofer refuses a connection if the server resets it right after accept"
-	timeWait    = "netgofer ignores a new connection if the server closed the last one from this port first"
 	stillDials  = "netgofer still connects if the application gave up"
 	onlyPeer    = "netgofer only forwards datagrams of the address to which the application sent one"
 	usedUp      = "netgofer keeps closed UDP sockets for 30 seconds, and refuses everything when it has 4096 connections"
 	lateAnswer  = "netgofer drops a datagram if an earlier answer to the same port came after the socket was closed"
 	otherError  = "netgofer refuses a connection if its own connection fails for any reason"
+	hostAccepts = "by design: netgofer accepts a connection before a firewall rule in the sandbox can drop it"
 	noTimeout   = "TCP_USER_TIMEOUT only has an effect on the connection to netgofer"
 	noICMPv6    = "netstack ignores the ICMPv6 error for an unreachable address"
 	lostAtExit  = "the sandbox ends with the application, and data that is not sent yet is lost"
@@ -125,6 +128,9 @@ var knownFailures = []knownFailure{
 	{env: "netgofer", role: "client", name: "tcp/wait for the end", client: "poll did not return, now it has IN OUT RDHUP", reason: noWakeup},
 	{env: "netstack", role: "client", name: "tcp/client exits after sending", server: "data is missing", random: true, reason: lostAtExit},
 	{env: "netstack", role: "server", name: "tcp/server exits after sending", client: "data is missing", random: true, reason: lostAtExit},
+	{env: "netgofer", role: "server", name: "tcp/server exits after sending", client: "data is missing", random: true, reason: lostAtExit},
+	{env: "netgofer", role: "server", name: "tcp/server drops connections", client: "connected, then connection reset by peer", reason: hostAccepts},
+	{env: "netgofer", role: "server", name: "tcp/client resets after half close", server: "all 0 bytes, then EOF, then poll did not return, now it has IN OUT RDHUP", reason: lateReset},
 	{env: "netgofer", role: "client", name: "tcp/client exits after sending", server: "data is missing", random: true, reason: lostAtExit},
 	{env: "netgofer", role: "client", name: "tcp/server resets right after accept", client: "connect: connection refused", random: true, reason: refused},
 	{env: "netstack", role: "client", name: "tcp/host unreachable", network: "ipv6", client: "timeout", reason: noICMPv6},
@@ -137,8 +143,6 @@ var knownFailures = []knownFailure{
 	{env: "netgofer", role: "client", name: "udp/two servers", server: "different client ports", reason: otherPort},
 	{env: "netgofer", role: "client", name: "udp/same port after a late answer", server: "question 2: timeout", client: "timeout", reason: lateAnswer},
 	{env: "netgofer", role: "client", name: "udp/no listener", client: "timeout, timeout", reason: noICMPError},
-	// TODO(gvisor.dev/issues/15013): Remove this when gvisor.dev/pr/17844 is merged.
-	{env: "netgofer", role: "client", name: "tcp/connect again from the same port", server: "connection 2: timeout", client: "connection 2: timeout", reason: timeWait},
 	{env: "netgofer", role: "client", name: "tcp/client gives up while connecting", server: "a connection that nobody wants", reason: stillDials},
 	{env: "netgofer", role: "client", name: "udp/answer from another port, not connected", client: "timeout", reason: onlyPeer},
 	{env: "netgofer", role: "client", name: "udp/many exchanges, then tcp", server: "accept: timeout", client: "UDP: connection refused, then TCP: connection refused", reason: usedUp},
@@ -281,10 +285,6 @@ func testEnvironment(t *testing.T, env environment, exits bool, res results) {
 	if !exits {
 		all = startAgents(t, env)
 	}
-	if env.noServer {
-		t.Log("the application is only the client, clients cannot reach a server in this environment")
-	}
-
 	// A new port for each run, so that a run does not see packets of another one.
 	port := uint16(20000)
 	for _, c := range testCases {
@@ -293,7 +293,7 @@ func testEnvironment(t *testing.T, env environment, exits bool, res results) {
 		}
 		for _, ip := range addrs {
 			for _, role := range []string{"server", "client"} {
-				if role == "server" && (env.noServer || c.onlyClient) || role == "client" && c.onlyServer {
+				if role == "server" && (c.onlyClient || env.noUDPServer && strings.HasPrefix(c.name, "udp/")) || role == "client" && c.onlyServer {
 					continue
 				}
 				port++
@@ -322,6 +322,17 @@ func testEnvironment(t *testing.T, env environment, exits bool, res results) {
 						if r := server.receive(t); !r.Ready {
 							t.Fatalf("server: %s", r.Result)
 						}
+						if role == "server" && env.slowListen {
+							network, _, _ := strings.Cut(c.name, "/")
+							ports := []uint16{addr.Port()}
+							if c.twoServers {
+								ports = append(ports, secondAddr(addr, 1).Port())
+							}
+							a.host.send(t, request{Network: network, WaitPorts: ports})
+							if r := a.host.receive(t); !r.Ready {
+								t.Fatalf("netgofer: %s", r.Result)
+							}
+						}
 					}
 					client.send(t, request{Case: c.name, Addr: addr, Peer: serverAddr, Exit: c.exits && role == "client"})
 					clientResponse := client.receive(t)
@@ -344,12 +355,17 @@ func testEnvironment(t *testing.T, env environment, exits bool, res results) {
 					if role == "client" {
 						wantApp, wantPeer = wantPeer, wantApp
 					}
+					// With netgofer, the host kernel refuses clients if the application has
+					// no server.
+					sandboxCount := appCount
+					sandboxCount.Resets += hostCount.Resets
+					sandboxCount.ICMPErrors += hostCount.ICMPErrors
 					for _, side := range []struct {
 						name  string
 						want  packets
 						count counters
 						known bool
-					}{{"application", wantApp, appCount, !exits}, {"peer", wantPeer, peerCount, true}} {
+					}{{"application", wantApp, sandboxCount, !exits}, {"peer", wantPeer, peerCount, true}} {
 						if side.known && side.want.Resets && side.count.Resets == 0 {
 							t.Errorf("the case is not valid: the %s sent no reset", side.name)
 						}

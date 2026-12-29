@@ -2210,6 +2210,15 @@ func (e *Endpoint) SetSockOpt(opt tcpip.SettableSocketOption) tcpip.Error {
 	return nil
 }
 
+// SendQueueSize returns the number of bytes in the send buffer that the peer did
+// not acknowledge, including those that were not sent yet.
+func (e *Endpoint) SendQueueSize() int {
+	e.sndQueueInfo.sndQueueMu.Lock()
+	defer e.sndQueueInfo.sndQueueMu.Unlock()
+	// SndBufUsed is negative after the peer acknowledged a FIN.
+	return max(0, e.sndQueueInfo.SndBufUsed)
+}
+
 // readyReceiveSize returns the number of bytes ready to be received.
 //
 // +checklocksexclude:e.segmentQueue.mu

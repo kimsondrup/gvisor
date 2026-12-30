@@ -392,9 +392,6 @@ func (a *agent) counters(t *testing.T) counters {
 
 // runs returns true if the side r of c runs in e with the given IP version.
 func (e environment) runs(c testCase, r role, version string) bool {
-	if e.passt && (r == server || version == ipv6) {
-		return false
-	}
 	if r == server {
 		return !c.onlyClient && (!e.noServer || c.allNICs)
 	}

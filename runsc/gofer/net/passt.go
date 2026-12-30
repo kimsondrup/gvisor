@@ -193,6 +193,11 @@ func passtPacketAllowed(f *egressfilter.Filter, pkt []byte) bool {
 			if len(payload) < header.TCPMinimumSize {
 				return false
 			}
+			// Only a SYN without ACK opens a connection. Other packets belong to a
+			// connection that was allowed, or that came from outside.
+			if header.TCP(payload).Flags()&(header.TCPFlagSyn|header.TCPFlagAck) != header.TCPFlagSyn {
+				return true
+			}
 			return f.Allows(dst, header.TCP(payload).DestinationPort())
 		case header.UDPProtocolNumber:
 			if len(payload) < header.UDPMinimumSize {

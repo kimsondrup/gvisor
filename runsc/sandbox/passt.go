@@ -22,6 +22,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -127,6 +128,89 @@ const (
 	passtRequirement = "rootless sandbox networking requires passt (https://passt.top) " + config.MinPasstRelease + " or newer"
 )
 
+// PROTOTYPE: the sandbox gets the addresses of the first NIC of the network namespace,
+// also IPv6, and passt accepts connections. Extra arguments are in the file.
+const passtPrototypeFile = "/root/pst/inbound"
+
+var passtInbound []string
+
+// passtNetns is the network namespace of the spec: passt and netgofer run there, and
+// the sandbox has an empty one.
+var passtNetns string
+
+func passtPrototype() bool {
+	_, err := os.Stat(passtPrototypeFile)
+	return err == nil
+}
+
+// inPasstNetns calls f in passtNetns.
+func inPasstNetns(f func()) {
+	if passtNetns == "" {
+		f()
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		// The thread stays in the namespace, so it must end with the goroutine.
+		runtime.LockOSThread()
+		fd, err := unix.Open(passtNetns, unix.O_RDONLY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			log.Warningf("passt netns: %v", err)
+			return
+		}
+		defer unix.Close(fd)
+		if err := unix.Setns(fd, unix.CLONE_NEWNET); err != nil {
+			log.Warningf("passt setns: %v", err)
+			return
+		}
+		f()
+	}()
+	<-done
+}
+
+func initPasstPrototype() { inPasstNetns(initPasstAddrs) }
+
+func initPasstAddrs() {
+	b, err := os.ReadFile(passtPrototypeFile)
+	if err != nil || passtInbound != nil {
+		return
+	}
+	passtInbound = strings.Fields(string(b))
+	ifaces, _ := net.Interfaces()
+	for _, i := range ifaces {
+		if i.Flags&net.FlagLoopback != 0 || i.Flags&net.FlagUp == 0 {
+			continue
+		}
+		addrs, _ := i.Addrs()
+		passtEth0Addresses, passtEth0Routes = nil, nil
+		for _, a := range addrs {
+			pfx, err := netip.ParsePrefix(a.String())
+			if err != nil || pfx.Addr().IsLinkLocalUnicast() {
+				continue
+			}
+			passtEth0Addresses = append(passtEth0Addresses, pfx)
+			passtEth0Routes = append(passtEth0Routes, sentryapi.Route{Destination: pfx.Masked()})
+			if pfx.Addr().Is4() {
+				passtGuestAddr = pfx.Addr()
+			} else {
+				passtGuestAddr6 = pfx.Addr()
+			}
+		}
+		passtEth0Routes = append(passtEth0Routes,
+			sentryapi.Route{Destination: netip.PrefixFrom(passtGateway, 32)})
+		if passtGuestAddr6.IsValid() {
+			passtEth0Routes = append(passtEth0Routes, sentryapi.Route{Destination: netip.PrefixFrom(passtGateway6, 128)})
+		}
+		return
+	}
+}
+
+var (
+	passtGuestAddr6 netip.Addr
+	passtGateway6   = netip.MustParseAddr("fd00:2::2")
+)
+
 // PasstGuestIPv4 returns the fixed IPv4 address assigned to eth0 in passt mode.
 func PasstGuestIPv4() [4]byte {
 	return passtGuestAddr.As4()
@@ -187,7 +271,7 @@ func resolvePasstBinary(conf *config.Config, euid int, hasSysAdmin func() bool, 
 	if conf.Network != config.NetworkSandbox {
 		return "", nil
 	}
-	if !conf.Rootless && (euid == 0 || hasSysAdmin()) {
+	if !conf.Rootless && (euid == 0 || hasSysAdmin()) && (!passtPrototype() || conflictsWithPasst(conf)) {
 		return "", nil
 	}
 	if conflictsWithPasst(conf) {
@@ -431,7 +515,7 @@ func sandboxNetworkNamespace(conf *config.Config, spec *specs.Spec, usePasst boo
 		return ns, ok, nil
 	}
 	if usePasst {
-		if ok && ns.Path != "" {
+		if ok && ns.Path != "" && !passtPrototype() {
 			return specs.LinuxNamespace{}, false, fmt.Errorf("passt mode cannot use network namespace %q from the OCI spec: remove it from the spec, or use --network=none or --network=host", ns.Path)
 		}
 		return specs.LinuxNamespace{Type: specs.NetworkNamespace}, true, nil
@@ -491,7 +575,14 @@ func passtLinksAndRoutes(conf *config.Config, disableIPv6, isRestore bool, udsFi
 // every socket it receives without closing earlier ones, so a failed proxy
 // start before retry would leak sockets in the sentry.
 func (s *Sandbox) setupPasstNetwork(conn *urpc.Client, pid int, spec *specs.Spec, conf *config.Config, disableIPv6 bool, isRestore bool, udsHost, udsSandbox *os.File) error {
+	if ns, ok := specutils.GetNS(specs.NetworkNamespace, spec); ok && passtPrototype() {
+		passtNetns = ns.Path
+	}
+	initPasstPrototype()
 	args := passtLinksAndRoutes(conf, disableIPv6, isRestore, udsSandbox)
+	if passtGuestAddr6.IsValid() {
+		args.Defaultv6Gateway = sentryapi.DefaultRoute{Route: sentryapi.Route{Destination: netip.PrefixFrom(netip.IPv6Unspecified(), 0), Gateway: passtGateway6}, Name: defaultPrimaryInterfaceName}
+	}
 	if conf.PCAP != "" {
 		pcap, err := specutils.OpenAndTruncateRegularFile(conf.PCAP, 0600)
 		if err != nil {
@@ -519,6 +610,17 @@ func (s *Sandbox) setupPasstNetwork(conn *urpc.Client, pid int, spec *specs.Spec
 // passtArgs returns the passt command line arguments. fd is the passt end of
 // the connected socket to netgofer.
 func passtArgs(fd int) []string {
+	initPasstPrototype()
+	if passtInbound != nil {
+		args := []string{"--fd", strconv.Itoa(fd), "--one-off", "--mac-addr", passtMAC, "--no-map-gw", "--no-dhcp", "--no-dhcp-dns", "--no-dhcp-search", "--no-ra", "--no-ndp", "--no-dhcpv6", "--dns", "none", "--search", "none", "--quiet",
+			"--address", passtGuestAddr.String(), "--gateway", passtGateway.String()}
+		if passtGuestAddr6.IsValid() {
+			args = append(args, "--address", passtGuestAddr6.String(), "--gateway", passtGateway6.String())
+		} else {
+			args = append(args, "--ipv4-only")
+		}
+		return append(args, passtInbound...)
+	}
 	return []string{
 		"--fd", strconv.Itoa(fd),
 		"--one-off",
@@ -611,7 +713,17 @@ func startPasst(passtBinary string, cloneIntoCgroupFD *os.File) (*os.File, error
 	}
 
 	log.Infof("Starting passt: %s %v", cmd.Path, cmd.Args)
-	if err := cmd.Start(); err != nil {
+	var startErr error
+	inPasstNetns(func() {
+		if passtNetns != "" {
+			// passt drops its capabilities before it listens.
+			if err := os.WriteFile("/proc/sys/net/ipv4/ip_unprivileged_port_start", []byte("0"), 0); err != nil {
+				log.Warningf("ip_unprivileged_port_start: %v", err)
+			}
+		}
+		startErr = cmd.Start()
+	})
+	if err := startErr; err != nil {
 		_ = outW.Close()
 		_ = unix.Close(outFDs[0])
 		_ = netgoferEnd.Close()

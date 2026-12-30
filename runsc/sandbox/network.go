@@ -740,6 +740,8 @@ func (s *Sandbox) startProxy(conf *config.Config, spec *specs.Spec, udsHost *os.
 			Type: specs.NetworkNamespace,
 			Path: netNS,
 		}}
+	} else if passtNetns != "" {
+		nss = []specs.LinuxNamespace{{Type: specs.NetworkNamespace, Path: passtNetns}}
 	}
 
 	// Ensure we don't leak FDs to the netgofer and passt processes.

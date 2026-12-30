@@ -140,6 +140,12 @@ const (
 	// defaultMTU is the MTU assumed for a network link when none is otherwise
 	// known. It matches the conventional Ethernet MTU.
 	defaultMTU = 1500
+
+	// netgoferMTU is the MTU of the link between the sandbox and netgofer. Larger
+	// packets are faster, and they never leave the host: netgofer forwards the data
+	// with its own sockets, and the host kernel uses the MTU of the real network.
+	// This is the same as passtMTU.
+	netgoferMTU = 65520
 )
 
 // hasFDBasedLink reports whether args.FDBasedLinks contains a link with the
@@ -647,6 +653,10 @@ func createInterfacesAndRoutesFromNS(conn *urpc.Client, nsPath string, conf *con
 		link := &args.FDBasedLinks[i]
 		if conf.UseNetworkProxy() && link.Name == primaryIface {
 			configureProxyLink(link)
+			if conf.Netgofer.Enabled() {
+				// The peer of --network-proxy-path may not support larger packets.
+				link.MTU = netgoferMTU
+			}
 			primaryMTU = link.MTU
 			args.FilePayload.Files = append(args.FilePayload.Files, udsFile)
 		} else {
